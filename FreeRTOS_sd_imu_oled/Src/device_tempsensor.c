@@ -6,12 +6,11 @@
  *  精度改良（VREFINT 補償）：
  *    原本假設 VDDA = 3.3V 去換算感測器電壓，但實際供電常不到 3.3V（Discovery
  *    板尤其），會把溫度系統性算高。這裡改讀晶片內建的 VREFINT（channel 17，
- *    固定 ~1.21V 帶隙基準）當「已知電壓尺」：
- *        adc_ref  = VREFINT / VDDA × 4095
- *        adc_temp = V_sense / VDDA × 4095
- *    兩式相除，VDDA 約分掉：
- *        V_sense = adc_temp / adc_ref × VREFINT
- *    這樣不必知道 VDDA 究竟幾伏，供電飄動也自動補償。
+ *    ~1.21V 帶隙基準）當「已知電壓尺」，先反推這一刻的 VDDA，再用它換算：
+ *        VDDA    = VREFINT × 4095 / adc_ref
+ *        V_sense = adc_temp × VDDA / 4095
+ *    VREFINT 用出廠校正值 VREFINT_CAL（見 vdda_locked），溫度與 status 的
+ *    VDDA 走同一條路。
  *
  *  Created on: Aug 2, 2026
  *      Author: xushu
@@ -111,44 +110,51 @@ uint16_t tempsensor_read_raw(void)
  * 1.18~1.24V，換算出來的 VDDA 帶著 ±2.5% 的系統性誤差（3.3V 下約 ±80mV）。
  * 拿來判斷「供電是不是掉到 SD 卡規格下限」時，這個誤差跟要判斷的量級同級，
  * 等於沒在量。改用同一顆晶片自己的校正值就沒有這個問題：
- *     VDDA = 3.3V × VREFINT_CAL / adc_ref
- * 注意這只修正 VDDA 的絕對值；tempsensor_read_c() 用的是比值法，VDDA 會約分
- * 掉，本來就不受影響。 */
+ *     VREFINT = 3.3V × VREFINT_CAL / 4095
+ *
+ * 溫度也一樣要用它。以前溫度走「比值法」、乘的是典型值 1.21V，註解還說
+ * VDDA 約分掉所以不受影響 —— 約掉的是 VDDA，VREFINT 本身是直接乘進
+ * V_sense 的：±2.5% × 0.76V ≈ ±19mV，除以 2.5mV/°C 是 ±7.6°C 的系統誤差。 */
 #define VREFINT_CAL_ADDR    ((const volatile uint16_t *)0x1FFF7A2AU)
 #define VREFINT_CAL_VDDA    3.3f
 
-float tempsensor_vdda(void)
+/* 量 VREFINT 反推這一刻的 VDDA（V），讀不到回 0。呼叫端持有 adc_lock。 */
+static float vdda_locked(void)
 {
-    adc_lock();
     uint16_t adc_ref = adc_read_channel(VREF_ADC_CHANNEL);
-    adc_unlock();
     if (adc_ref == 0) {
         return 0.0f;                        /* 異常：避免除以 0 */
     }
 
-    uint16_t cal = *VREFINT_CAL_ADDR;
     /* 校正值理應落在 1500~1800 附近。晶片沒燒到（讀回 0 或 0xFFFF）就退回
      * 典型值，寧可少一點精度也不要印出離譜的電壓。 */
-    if (cal < 1000U || cal > 2500U) {
-        return TS_VREFINT_V * ADC_MAX / (float)adc_ref;
-    }
-    return VREFINT_CAL_VDDA * (float)cal / (float)adc_ref;
+    uint16_t cal  = *VREFINT_CAL_ADDR;
+    float    vref = (cal >= 1000U && cal <= 2500U)
+                  ? VREFINT_CAL_VDDA * (float)cal / ADC_MAX
+                  : TS_VREFINT_V;
+    return vref * ADC_MAX / (float)adc_ref;
+}
+
+float tempsensor_vdda(void)
+{
+    adc_lock();
+    float v = vdda_locked();
+    adc_unlock();
+    return v;
 }
 
 float tempsensor_read_c(void)
 {
-    /* 兩次轉換必須是原子的：比值法要求 adc_temp 與 adc_ref 來自同一段時間、
-     * 而且中間沒有別人動過 SQR3/DR。被搶的話兩者會變成同一個通道的值，
-     * 比值 = 1 → 溫度算出 205°C。 */
+    /* 兩次轉換包在同一把鎖內：adc_temp 與 VDDA 要來自同一段時間，而且中間
+     * 沒有別人動過 SQR3/DR。被搶的話兩次會讀到同一個通道的值，溫度離譜。 */
     adc_lock();
     uint16_t adc_temp = adc_read_channel(TS_ADC_CHANNEL);
-    uint16_t adc_ref  = adc_read_channel(VREF_ADC_CHANNEL);
+    float    vdda     = vdda_locked();
     adc_unlock();
-    if (adc_ref == 0) {
+    if (vdda == 0.0f) {
         return -999.0f;                     /* VREFINT 讀不到：回離譜值而非除以 0 */
     }
 
-    /* VDDA 約分掉：V_sense = adc_temp / adc_ref × VREFINT */
-    float v_sense = (float)adc_temp / (float)adc_ref * TS_VREFINT_V;
+    float v_sense = (float)adc_temp * vdda / ADC_MAX;
     return (v_sense - TS_V25) / TS_AVG_SLOPE + 25.0f;
 }
