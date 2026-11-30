@@ -65,9 +65,9 @@ int app_datalogger_mount_retries(void);
 /* SD 是否已掛載。0 = 降級模式（CLI/OLED 可用，start 會失敗）。 */
 int app_datalogger_mounted(void);
 
-/* 沒掛載時重掛一次（只重掛，不開檔、不進 LOGGING）。只在 IDLE 做事：
- * DL_ERROR 的卸載狀態歸 recover 管。Logger task 定期呼叫，讓插回來的卡
- * 不必等人 start 就回到 READY。回傳 0=已掛載 / -1=沒掛上（原因在 mount_result）。 */
+/* 沒掛載時重掛一次（只重掛，不開檔、不進 LOGGING）。DL_ERROR 留下、還沒
+ * 收拾的舊檔歸 recover / stop 管，這裡不會動它。Logger task 定期呼叫，讓插
+ * 回來的卡不必等人 start 就回到 READY。回傳 0=已掛載 / -1=沒掛上（原因在 mount_result）。 */
 int app_datalogger_remount(void);
 
 /* IDLE 且已掛載時問卡還在不在（CMD13）；不在就卸載，交給 remount 接手。

@@ -23,7 +23,7 @@
 #include "app_datalogger.h"
 #include "bus_port.h"       /* spi1_lock（FatFs/SD）*/
 #include "ff.h"
-#include "diskio.h"     /* disk_initialize：只重置卡、不換掉 volume（見 dl_salvage_locked）*/
+#include "diskio.h"     /* disk_initialize：只重置卡、不換掉 volume（見 vol_salvage_locked）*/
 #include "device_sdcard.h"  /* sd_check_alive：IDLE 時偵測拔卡（FatFs 沒有對應的 API）*/
 #include "device_mpu6050.h"   /* mpu6050_axes_t（write_sample 的參數）*/
 #include "FreeRTOS.h"
@@ -35,21 +35,43 @@ static FIL        s_fil;
 static dl_state_t s_state = DL_IDLE;
 static uint32_t   s_count;
 static char       s_filename[16];   /* "log_NNN.csv" + '\0' */
-static uint8_t    s_mounted;
+
+/* volume（卡 + FatFs 的 s_fs）的狀態。
+ *
+ * 以前用兩個 bool（s_mounted、s_fil_orphan）表達，組合出四種、其中一種不
+ * 合法，而且 s_mounted = 0 有兩個意思：真的沒掛，或「卡出錯了，但 volume
+ * 刻意留著等救舊檔」。結果每個會 f_mount 的地方都得自己記得「DL_ERROR 時
+ * 不能掛」。現在狀態寫明白，轉換只發生在下面四支 vol_*_locked()：
+ *
+ *   UNMOUNTED ──vol_mount──▶ MOUNTED ──vol_suspend──▶ SUSPENDED
+ *       ▲                      │  ▲                       │
+ *       └────vol_unmount───────┘  └──vol_salvage 成功──────┤
+ *       ▲                                                  │
+ *       └──────────────vol_salvage 失敗／放棄──────────────┘
+ *
+ * SUSPENDED：寫入或 sync 失敗。卡多半只是卡住，s_fs 與 s_fil 刻意不動 ——
+ * 一 f_mount 就換掉 volume，舊檔沒寫出去的 sector、長度、FAT 鏈全丟。
+ *
+ * 只在持有 spi1_lock 時寫；app_datalogger_mounted() 不上鎖讀，讀到舊值無害。 */
+typedef enum {
+    VOL_UNMOUNTED = 0,
+    VOL_MOUNTED,
+    VOL_SUSPENDED,
+} vol_state_t;
+static vol_state_t s_vol = VOL_UNMOUNTED;
 
 static SemaphoreHandle_t s_state_mtx;   /* 保護 s_state / s_count / s_filename */
 static uint8_t    s_fres;               /* 最後一次寫入失敗的 FatFs FRESULT */
 static uint32_t   s_err_count;          /* 累計寫入失敗次數 */
 static uint8_t    s_mount_retries;      /* 開機掛載重試了幾次（0 = 一次就過）*/
-static uint8_t    s_fil_orphan;         /* DL_ERROR 留下的舊檔還沒收拾（s_fil 仍掛在舊 volume）*/
 static uint32_t   s_recover_count;      /* DL_ERROR 自動/手動恢復成功次數（累計）*/
 static uint32_t   s_remount_tries;      /* IDLE 沒掛載時 remount 實際試過幾次（累計）*/
 
 static TaskHandle_t s_producer;         /* sensor task handle；start 成功時喚醒它 */
 
-/* 診斷：volume 目前為什麼沒掛上（s_mounted = 0 時才有意義）。
- * 來源不只 f_mount：DL_ERROR 收拾舊檔失敗時是 f_close 的結果，卡重置起不來
- * 或 IDLE 偵測到拔卡時直接記 FR_NOT_READY。讀的人：開機 FS FAIL 畫面、
+/* 診斷：volume 目前為什麼不能用（s_vol != VOL_MOUNTED 時才有意義）。
+ * 只由 vol_*_locked() 寫：f_mount 的結果、救舊檔時 f_close 的結果，或卡重置
+ * 起不來、IDLE 偵測到拔卡時的 FR_NOT_READY。讀的人：開機 FS FAIL 畫面、
  * OLED 的 NO SD、status 的 NOT MOUNTED、start 失敗訊息。
  *   1=FR_DISK_ERR、3=FR_NOT_READY → SPI/卡片硬體；13=FR_NO_FILESYSTEM → 不是 FAT32 */
 static volatile FRESULT s_mount_res = FR_OK;
@@ -106,45 +128,89 @@ static FRESULT dl_open_new_locked(void)
     return fr;
 }
 
-/* 收拾 DL_ERROR 留下的舊檔。呼叫端持有 spi1_lock。
- *
- * 寫入失敗時卡多半只是卡住了（供電邊界下 busy 一直不放），從 CMD0 重新
- * 初始化就會好 —— 實測 stop 再 start 就恢復。但重新初始化不能走 f_mount：
- * volume 一換掉，s_fil 就失效，fp->buf 裡沒寫出去的那個 sector、檔案長度、
- * FAT 鏈全部跟著丟，舊檔只剩上一次 f_sync 的內容。
- *
- * 所以直接呼叫 disk_initialize() 只重置卡，volume 原封不動，再 f_close。
- * f_sync 不看 fp->err（只有 f_read/f_write 看），卡好了就會把 dirty sector、
- * FAT、目錄項依序寫回去，舊檔救到失敗前最後一筆（最後一行可能只寫了半行）。
- *
- * give_up：卡還起不來時要不要放棄舊檔。自動恢復傳 0（留著下一秒再救），
- * 使用者 stop 傳 1（stop 不能卡在一張死卡上）。
- * 回傳 FR_OK = 收好了或本來就沒有舊檔；卡沒起來且 give_up = 0 時回
- * FR_NOT_READY，s_fil_orphan 維持 1。 */
-static FRESULT dl_salvage_locked(int give_up)
+/* ───────────────── volume 狀態轉換（呼叫端一律持有 spi1_lock）───────────────── */
+
+/* UNMOUNTED → MOUNTED。全檔案唯一一個 f_mount(&s_fs) 的地方。
+ * f_mount(opt=1) 會呼叫 disk_initialize() → sd_init()，是真的從 CMD0 重跑。
+ * 只從 UNMOUNTED 動作：MOUNTED 時什麼都不做；SUSPENDED 時拒絕 —— 這一條
+ * 規則以前散在 remount / start / recover 各自的註解裡。 */
+static FRESULT vol_mount_locked(void)
 {
-    if (!s_fil_orphan) {
+    if (s_vol == VOL_MOUNTED) {
         return FR_OK;
     }
+    if (s_vol == VOL_SUSPENDED) {
+        return FR_NOT_READY;        /* 舊檔還沒收拾，歸 vol_salvage_locked 管 */
+    }
+    s_mount_res = f_mount(&s_fs, "", 1);
+    if (s_mount_res == FR_OK) {
+        s_vol = VOL_MOUNTED;
+    }
+    return s_mount_res;
+}
+
+/* 任何狀態 → UNMOUNTED。全檔案唯一一個 f_mount(NULL) 的地方。
+ * 丟掉 FatFs 對這張卡的快取（FAT window、free cluster 數）與 s_fil：
+ * 插回來的可能是另一張卡，或快取已經跟卡上對不起來，不能帶著繼續寫。 */
+static void vol_unmount_locked(FRESULT reason)
+{
+    f_mount(NULL, "", 0);
+    s_vol       = VOL_UNMOUNTED;
+    s_mount_res = reason;           /* status 的 NOT MOUNTED 才印得出原因 */
+}
+
+/* MOUNTED → SUSPENDED，同時翻 DL_ERROR。write_sample / sync 失敗時呼叫。
+ *
+ * FatFs 已經把錯誤鎖進 s_fil.err，之後每次 f_write 都在開頭直接返回，所以
+ * 這次 session 到此為止：Sensor 停止取樣、Logger 不再寫，使用者看得到。
+ * 檔案先不關、volume 也不卸 —— 留給 recover（Logger 每秒自動試）或 stop
+ * 先重置卡再 f_close，已寫進去的資料保住。
+ *
+ * 不再當成 MOUNTED：檔案層錯誤常常是卡退回 idle state 造成的（供電瞬斷、
+ * 熱插拔），不能假設卡還在線，恢復一律從 CMD0 重跑。 */
+static void vol_suspend_locked(FRESULT fr)
+{
+    s_vol = VOL_SUSPENDED;
+    state_lock();
+    s_fres = (uint8_t)fr;
+    s_err_count++;
+    s_state = DL_ERROR;
+    state_unlock();
+}
+
+/* SUSPENDED → MOUNTED（救回舊檔）或 UNMOUNTED（救不回來 / 放棄）。
+ *
+ * 寫入失敗時卡多半只是卡住了（供電邊界下 busy 一直不放），從 CMD0 重新
+ * 初始化就會好 —— 實測 stop 再 start 就恢復。重新初始化刻意不走 f_mount
+ * （理由見 VOL_SUSPENDED），而是 disk_initialize() 只重置卡、volume 原封
+ * 不動，再 f_close：f_sync 不看 fp->err（只有 f_read/f_write 看），卡好了
+ * 就會把 dirty sector、FAT、目錄項依序寫回去，舊檔救到失敗前最後一筆
+ * （最後一行可能只寫了半行）。
+ *
+ * give_up：卡還起不來時要不要放棄舊檔。自動恢復傳 0（維持 SUSPENDED，下一秒
+ * 再救），使用者 stop 傳 1（stop 不能卡在一張死卡上）。
+ * 不在 SUSPENDED 時什麼都不做、回 FR_OK。 */
+static FRESULT vol_salvage_locked(int give_up)
+{
+    if (s_vol != VOL_SUSPENDED) {
+        return FR_OK;
+    }
+
     FRESULT fr;
     if (disk_initialize(0) & STA_NOINIT) {
         if (!give_up) {
-            return FR_NOT_READY;
+            s_mount_res = FR_NOT_READY; /* start 失敗訊息印得出原因 */
+            return FR_NOT_READY;        /* 維持 SUSPENDED，舊檔留著 */
         }
         fr = FR_NOT_READY;
     } else {
         fr = f_close(&s_fil);
     }
-    s_fil_orphan = 0;
 
     if (fr == FR_OK) {
-        s_mounted = 1;              /* 卡好了、volume 沒動過，直接可以開新檔 */
+        s_vol = VOL_MOUNTED;            /* 卡好了、volume 沒動過，直接可以開新檔 */
     } else {
-        /* 救不回來：卸載 volume，讓 s_fil 跟 FatFs 的 FAT 快取一起作廢，
-         * 下次重新掛載，不帶著可能不一致的快取繼續寫。 */
-        f_mount(NULL, "", 0);
-        s_mounted   = 0;
-        s_mount_res = fr;           /* status 的 NOT MOUNTED 才印得出原因 */
+        vol_unmount_locked(fr);         /* 救不回來：連同可能不一致的快取一起丟 */
     }
     return fr;
 }
@@ -168,23 +234,23 @@ int app_datalogger_init(void)
      * 確定性失敗，所以重試很有效。
      *
      * 每次之間隔 200ms 讓電源與卡片內部穩定；三次都失敗才真的放棄。
-     * 跑在 bootstrap task 脈絡，vTaskDelay 合法。 */
+     * 跑在 bootstrap task 脈絡，vTaskDelay 合法。鎖只包住掛載本身，不跨
+     * delay —— 此刻還沒有別的 task，但照規矩來。 */
+    FRESULT fr = FR_NOT_READY;
     for (int attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) {
             vTaskDelay(pdMS_TO_TICKS(200));
         }
-        s_mount_res = f_mount(&s_fs, "", 1);
-        if (s_mount_res == FR_OK) {
+        spi1_lock();
+        fr = vol_mount_locked();
+        spi1_unlock();
+        if (fr == FR_OK) {
             break;
         }
         s_mount_retries++;
     }
-    if (s_mount_res != FR_OK) {
-        return -2;                  /* 掛載失敗：FRESULT 存在 s_mount_res */
-    }
-    s_mounted = 1;
     s_state = DL_IDLE;
-    return 0;
+    return (fr == FR_OK) ? 0 : -2;  /* 掛載失敗：FRESULT 存在 s_mount_res */
 }
 
 int app_datalogger_mount_result(void)
@@ -194,55 +260,39 @@ int app_datalogger_mount_result(void)
 
 int app_datalogger_start(void)
 {
-    /* 從 DL_ERROR 直接 start：跟自動恢復走同一條路（先救舊檔再開新檔）。
-     * 不能先跑下面的 f_mount —— 那會換掉 volume，舊檔沒寫回去的部分就沒了。 */
+    /* 從 DL_ERROR 直接 start：跟自動恢復走同一條路（先救舊檔再開新檔）。 */
     if (app_datalogger_state() == DL_ERROR) {
         return app_datalogger_recover();
-    }
-
-    if (!s_mounted) {
-        /* 開機那三次掛載失敗，不代表卡從此不能用 —— 供電邊界下卡往往只是
-         * 慢了一步（FRESULT 3 = FR_NOT_READY）。但 s_mounted 以前是開機一鎚
-         * 定音，之後就算卡完全正常也解不開，只能重開機。
-         *
-         * 實測踩到：剛完整格式化過的卡，開機第一次 f_mount 沒過，之後 ls
-         * 讀得好好的、free 也正確（FatFs 在下一次 API 呼叫時自己重掛成功了），
-         * 唯獨 start 一直回 -1 —— 而且那條路徑不設 s_fres，CLI 只能印一句
-         * 沒有任何資訊的 "start failed"。
-         *
-         * 所以這裡當場重掛一次。f_mount(opt=1) 會真的重跑 disk_initialize()
-         * → sd_init()，是實質重試而不是只改旗標。 */
-        spi1_lock();
-        s_mount_res = f_mount(&s_fs, "", 1);
-        spi1_unlock();
-        if (s_mount_res != FR_OK) {
-            return -1;              /* 原因在 app_datalogger_mount_result() */
-        }
-        s_mounted = 1;
-        state_lock();
-        s_state = DL_IDLE;
-        state_unlock();
     }
     if (app_datalogger_state() == DL_LOGGING) {
         return 0;                   /* 已在記錄 */
     }
 
     int     rc = 0;
-    FRESULT fr;
+    FRESULT fr = FR_OK;
     spi1_lock();
-    fr = dl_open_new_locked();
-    if (fr != FR_OK) {
-        rc = -2;
+    /* 沒掛載就當場重掛一次，不等 Logger 的定期重探：使用者按了 start 就該
+     * 馬上試。實測踩到過：剛完整格式化過的卡開機第一次 f_mount 沒過，之後
+     * ls 讀得好好的，唯獨 start 一直回 -1。 */
+    if (vol_mount_locked() != FR_OK) {
+        rc = -1;                    /* 原因在 app_datalogger_mount_result() */
+    } else {
+        fr = dl_open_new_locked();
+        if (fr != FR_OK) {
+            rc = -2;
+        }
     }
     spi1_unlock();
 
-    if (rc != 0) {
-        /* 失敗原因留在 s_fres，讓 status 印得出 FRESULT。沒有這個的話
+    if (rc == -2) {
+        /* 開檔失敗的原因留在 s_fres，讓 status 印得出 FRESULT。沒有這個的話
          * CLI 只能說 "start failed"，分不出 FR_DISK_ERR(1) 是供電/接觸，
          * 還是 FR_NOT_READY(3) 是卡根本沒認到。 */
         state_lock();
         s_fres = (uint8_t)fr;
         state_unlock();
+    }
+    if (rc != 0) {
         return rc;
     }
 
@@ -263,24 +313,14 @@ int app_datalogger_start(void)
 
 int app_datalogger_remount(void)
 {
-    int rc = -1;
-
-    /* 只在 IDLE 重掛。DL_ERROR 時 s_mounted 也是 0，但 s_fil 還掛在舊 volume
-     * 上等 recover 收拾 —— 這裡一 f_mount 就把它作廢，舊檔沒寫回去的部分全丟。
-     *
-     * 跟 start 的重掛可能同時發生：兩邊都在 spi1_lock 內 f_mount，而且都是
-     * 「掛好才開檔」，所以最壞只是同一個 volume 多掛一次，不會換掉開著的檔。 */
+    /* 只從 UNMOUNTED 重掛。SUSPENDED（DL_ERROR 的舊檔還沒收拾）由
+     * vol_mount_locked 自己拒絕，這裡不用再判斷狀態。 */
     spi1_lock();
-    if (s_mounted) {
-        rc = 0;
-    } else if (app_datalogger_state() == DL_IDLE) {
+    if (s_vol == VOL_UNMOUNTED) {
         s_remount_tries++;
-        s_mount_res = f_mount(&s_fs, "", 1);
-        if (s_mount_res == FR_OK) {
-            s_mounted = 1;
-            rc = 0;
-        }
+        vol_mount_locked();
     }
+    int rc = (s_vol == VOL_MOUNTED) ? 0 : -1;
     spi1_unlock();
     return rc;
 }
@@ -289,19 +329,15 @@ int app_datalogger_check_card(void)
 {
     int rc = 0;
 
-    /* 只在 IDLE 且已掛載時問。LOGGING 時寫入失敗就會進 DL_ERROR，不必另外問；
-     * DL_ERROR 歸 recover 管。
+    /* 只在 IDLE 且已掛載時問。LOGGING 時有檔案開著，不能在它底下卸載 ——
+     * 寫入失敗本來就會進 SUSPENDED，不必另外問。
      *
      * 失敗要連兩次才算拔卡：麵包板上偶發一次雜訊就卸載，雖然下一秒會重掛回來，
      * 但白白重跑一次 init。卡真的不在的話，第二次一樣失敗，只多花幾十 µs。 */
     spi1_lock();
-    if (s_mounted && app_datalogger_state() == DL_IDLE
+    if (s_vol == VOL_MOUNTED && app_datalogger_state() == DL_IDLE
         && sd_check_alive() != SD_OK && sd_check_alive() != SD_OK) {
-        /* 跟 dl_salvage_locked 救不回來時同一套：卸載 volume，丟掉 FatFs 對
-         * 這張卡的快取。插回來的可能是另一張卡，不能帶著舊的 FAT 快取繼續用。 */
-        f_mount(NULL, "", 0);
-        s_mounted   = 0;
-        s_mount_res = FR_NOT_READY;
+        vol_unmount_locked(FR_NOT_READY);
         rc = -1;
     }
     spi1_unlock();
@@ -321,22 +357,17 @@ int app_datalogger_recover(void)
         return 0;                   /* 已經被別人恢復，或使用者 stop 了 */
     }
 
-    dl_salvage_locked(0);
-    if (s_fil_orphan) {
-        s_mount_res = FR_NOT_READY; /* 卡還起不來，舊檔留著下一秒再救 */
+    /* ① 救舊檔 → MOUNTED，或 UNMOUNTED（救不回來），或維持 SUSPENDED（卡還沒起來）
+     * ② 救不回來的話 volume 已卸載，重新掛載（還在 SUSPENDED 時 vol_mount 會拒絕）
+     * ③ 掛著就開新檔；沒掛著（SUSPENDED 或重掛失敗）原因都在 s_mount_res */
+    vol_salvage_locked(0);
+    vol_mount_locked();
+    if (s_vol != VOL_MOUNTED) {
         rc = -1;
     } else {
-        if (!s_mounted) {           /* 舊檔救不回來時 volume 已卸載，重新掛載 */
-            s_mount_res = f_mount(&s_fs, "", 1);
-            s_mounted   = (s_mount_res == FR_OK);
-        }
-        if (!s_mounted) {
-            rc = -1;
-        } else {
-            fr = dl_open_new_locked();
-            if (fr != FR_OK) {
-                rc = -2;
-            }
+        fr = dl_open_new_locked();
+        if (fr != FR_OK) {
+            rc = -2;
         }
     }
 
@@ -374,7 +405,7 @@ int app_datalogger_stop(void)
     dl_state_t st = app_datalogger_state();
 
     /* DL_ERROR 也要能 stop：舊檔還沒收拾，要先重置卡再 f_close，把已寫入
-     * 的部分收尾到 FAT，否則整個 session 的資料都拿不回來（見 dl_salvage_locked）。 */
+     * 的部分收尾到 FAT，否則整個 session 的資料都拿不回來（見 vol_salvage_locked）。 */
     if (st != DL_LOGGING && st != DL_ERROR) {
         return 0;
     }
@@ -390,12 +421,12 @@ int app_datalogger_stop(void)
      * f_close 失敗時 FIL 的狀態已經不可信，一律把 state 留在 IDLE 不重試。 */
     FRESULT fr;
     spi1_lock();
-    /* 看 s_fil_orphan 而不是 st：st 是進鎖前讀的，這中間自動恢復可能已經
-     * 開好新檔（那就該正常關新檔）；s_fil_orphan 在 spi1_lock 內才準。 */
-    if (s_fil_orphan) {
+    /* 看 s_vol 而不是 st：st 是進鎖前讀的，這中間自動恢復可能已經開好新檔
+     * （那就該正常關新檔）；s_vol 在 spi1_lock 內才準。 */
+    if (s_vol == VOL_SUSPENDED) {
         /* 不能直接 f_sync：卡多半還卡著，每個 sector 都要走滿 disk_write 的
          * 重試，stop 會停十幾秒。先重置卡；起不來就放棄舊檔。 */
-        fr = dl_salvage_locked(1);
+        fr = vol_salvage_locked(1);
     } else {
         fr = f_sync(&s_fil);
         FRESULT frc = f_close(&s_fil);
@@ -480,23 +511,7 @@ int app_datalogger_write_sample(uint32_t t_ms,
             state_unlock();
             rc = 0;
         } else {
-            /* FatFs 已經把錯誤鎖進 s_fil.err，之後每次 f_write 都會在
-             * 開頭直接返回。所以這次 session 到此為止，翻成 DL_ERROR：
-             * Sensor 會停止取樣、Logger 不再嘗試寫，使用者看得到。
-             * 檔案先不關 —— 標成 s_fil_orphan，留給 recover（Logger task
-             * 每秒自動試）或 stop 先重置卡再 f_close，已寫進去的資料保住。
-             *
-             * s_mounted 也一併清掉：檔案層錯誤常常是卡片層退回 idle state
-             * 造成的（供電瞬斷、熱插拔），不能假設卡還在線。recover 會從
-             * CMD0 重跑 sd_init()，而不是只清檔案狀態、對已經掉線的卡片
-             * 視而不見。 */
-            state_lock();
-            s_fres = (uint8_t)s_fil.err;
-            s_err_count++;
-            s_state = DL_ERROR;
-            state_unlock();
-            s_mounted    = 0;
-            s_fil_orphan = 1;       /* 舊檔留給 recover / stop 收拾 */
+            vol_suspend_locked((FRESULT)s_fil.err);   /* 見 vol_suspend_locked */
         }
     }
     spi1_unlock();
@@ -508,17 +523,10 @@ void app_datalogger_sync(void)
     spi1_lock();
     if (s_state == DL_LOGGING) {
         /* f_sync 失敗代表 FAT/目錄項沒寫回去，跟寫樣本失敗一樣嚴重，
-         * 同樣要翻狀態，不能再默默丟掉回傳值。同樣清 s_mounted，理由見
-         * write_sample 失敗那段。 */
+         * 同樣要翻狀態，不能再默默丟掉回傳值。 */
         FRESULT fr = f_sync(&s_fil);
         if (fr != FR_OK) {
-            state_lock();
-            s_fres = (uint8_t)fr;
-            s_err_count++;
-            s_state = DL_ERROR;
-            state_unlock();
-            s_mounted    = 0;
-            s_fil_orphan = 1;       /* 舊檔留給 recover / stop 收拾 */
+            vol_suspend_locked(fr);
         }
     }
     spi1_unlock();
@@ -558,7 +566,7 @@ int app_datalogger_mount_retries(void)
  * 只是 start 會失敗。 */
 int app_datalogger_mounted(void)
 {
-    return (int)s_mounted;
+    return s_vol == VOL_MOUNTED;
 }
 
 uint32_t app_datalogger_remount_tries(void)

@@ -787,7 +787,7 @@ static void bootstrap_task(void *arg)
      * 正好在最需要 i2cscan / status 診斷的時候把工具弄丟了。
      *
      * 改成降級模式：照樣把所有 task 建起來，只是 app_datalogger_start()
-     * 會因為 s_mounted == 0 而失敗。CLI、OLED、i2cscan、power、tasks 全部可用。
+     * 會因為沒掛載而失敗。CLI、OLED、i2cscan、power、tasks 全部可用。
      * 這在供電邊界的板子上很重要 —— 失敗時你需要一台還能跟你對話的機器。 */
     /* MPU6050 跟 SD 分開初始化：以前 MPU 沒過就連卡都不掛。開機沒接只是
      * 初值，Display 之後每秒重探，插上去就回到線上。

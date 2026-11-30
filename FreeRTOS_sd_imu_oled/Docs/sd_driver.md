@@ -555,14 +555,14 @@ recover()                                     （整段持有 spi1_lock）
   │
   ├─ state 已不是 DL_ERROR？ → 返回（別人恢復了，或使用者 stop 了）
   │
-  ├─ dl_salvage_locked()：收拾舊檔
+  ├─ vol_salvage_locked()：收拾舊檔（volume 必定是 SUSPENDED）
   │     disk_initialize()  ← 只重置卡（CMD0 起），volume 不動
-  │       ├─ 卡沒起來 → 舊檔留著，回 -1，下一秒再試
+  │       ├─ 卡沒起來 → 維持 SUSPENDED，舊檔留著，回 -1，下一秒再試
   │       └─ 卡起來了 → f_close(&s_fil)
-  │             ├─ 成功：舊檔救到失敗前最後一筆
-  │             └─ 失敗：f_mount(NULL) 卸載，丟掉可能不一致的快取
+  │             ├─ 成功：舊檔救到失敗前最後一筆 → MOUNTED
+  │             └─ 失敗：vol_unmount_locked() 卸載，丟掉可能不一致的快取 → UNMOUNTED
   │
-  ├─ volume 被卸載過？ → f_mount(&s_fs, "", 1) 重新掛載
+  ├─ vol_mount_locked()：UNMOUNTED 才真的 f_mount；MOUNTED 什麼都不做；SUSPENDED 拒絕
   ├─ 開新檔 log_NNN+1.csv、寫表頭
   └─ state → DL_LOGGING，s_recover_count++，喚醒 sensor
 ```
@@ -595,13 +595,25 @@ static 旗標），這是整個做法成立的前提。
 |---|---|
 | Logger 自動恢復，同時使用者按 start | `start()` 在 `DL_ERROR` 下直接呼叫 `recover()`。狀態**在 `spi1_lock` 內才檢查**，後到的那個看到已是 `LOGGING` 就返回，不會開兩個檔 |
 | 恢復開好新檔的同時使用者 stop | stop 先翻 `IDLE` 才等 `spi1_lock`，所以 recover 在鎖內看到 `IDLE` → 不翻回 `LOGGING`，**當場在鎖內**關掉新檔（放開鎖再關，可能誤關使用者接著 start 開的檔） |
-| stop 讀到 `DL_ERROR` 後、進鎖前，recover 剛好成功 | stop 用 `s_fil_orphan`（在鎖內才準）而不是進鎖前讀的 state 決定走哪條：沒有孤兒檔就正常 `f_sync` + `f_close` 新檔 |
+| stop 讀到 `DL_ERROR` 後、進鎖前，recover 剛好成功 | stop 用 `s_vol == VOL_SUSPENDED`（在鎖內才準）而不是進鎖前讀的 state 決定走哪條：不是 SUSPENDED 就正常 `f_sync` + `f_close` 新檔 |
 
 鎖序沿用 §8：`spi1_lock` 在外、`s_state_mtx` 在內。
 
 **`DL_ERROR` 下的 stop 也改了。** 原本直接 `f_sync` + `f_close`，但卡多半還卡著，每個 sector
-都要走滿 ② 的重試，stop 會停十幾秒。現在 stop 也走 `dl_salvage_locked(give_up = 1)`：
+都要走滿 ② 的重試，stop 會停十幾秒。現在 stop 也走 `vol_salvage_locked(give_up = 1)`：
 先重置卡，起得來就正常收尾，起不來就放棄舊檔、卸載 volume，立刻返回。
+
+**volume 狀態機。** 掛載狀態原本是兩個 bool（`s_mounted`、`s_fil_orphan`），而
+`s_mounted = 0` 同時代表「真的沒掛」和「卡出錯、volume 刻意留著等救舊檔」，結果每個
+會 `f_mount` 的地方都得自己記得「DL_ERROR 時不能掛」。現在收成一個三態 `s_vol`，
+轉換只發生在四支函式裡（呼叫端都持有 `spi1_lock`）：
+
+| 函式 | 轉換 | 誰呼叫 |
+|---|---|---|
+| `vol_mount_locked()` | UNMOUNTED → MOUNTED（唯一的 `f_mount(&s_fs)`；SUSPENDED 時拒絕） | init、start、remount、recover |
+| `vol_unmount_locked(reason)` | 任何 → UNMOUNTED（唯一的 `f_mount(NULL)`） | check_card（拔卡）、salvage 失敗 |
+| `vol_suspend_locked(fres)` | MOUNTED → SUSPENDED，並翻 `DL_ERROR` | write_sample / sync 失敗 |
+| `vol_salvage_locked(give_up)` | SUSPENDED → MOUNTED 或 UNMOUNTED | recover（give_up=0）、stop（give_up=1） |
 
 ### 10.5 可觀測性：status 重新分組
 
