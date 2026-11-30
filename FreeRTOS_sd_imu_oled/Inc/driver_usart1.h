@@ -16,8 +16,8 @@
  *   - usart1_read_byte      (blocking)     空就等到 timeout
  *   - usart1_try_read_byte  (non-blocking) 空就立刻回 ERR_EMPTY
  *   - usart1_try_read_line  (non-blocking) 沒完整一行就回 ERR_EMPTY
- * USART IDLE line interrupt 會在一筆傳輸結束時設旗標，main loop 可用
- * usart1_rx_idle_pending() 得知「有新資料可 parse」，不必一直 polling。
+ * USART IDLE 與 DMA RX 半滿／全滿中斷會呼叫 usart1_set_rx_callback() 註冊的
+ * callback 通知「有新資料」，不必一直 polling。
  *
  * NOTE:
  *   系統 clock = PLL 168MHz（HSE 8MHz 源，見 driver_rcc.c）
@@ -136,14 +136,6 @@ int usart1_send_busy(void);
  *   USART1_ERR_TIMEOUT = 等到 timeout 仍無資料
  */
 usart1_status_t usart1_read_byte(uint8_t *b);
-
-/*
- * 查詢 USART IDLE 事件是否觸發（= 一次資料傳輸結束）
- *   1 = 有；0 = 無。呼叫即清除（read-and-clear）。
- *
- *   if (usart1_rx_idle_pending()) { usart1_try_read_line(...); }
- */
-int usart1_rx_idle_pending(void);
 
 /*
  * 註冊 RX 通知 callback（事件驅動用）。

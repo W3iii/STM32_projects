@@ -62,12 +62,6 @@ static volatile int dma_idle = 1;
 static volatile uint8_t rx_dma_buf[RX_BUF_SIZE];
 static          uint8_t rx_tail = 0;   /* main reads, only main advances */
 
-/* IDLE 旗標：USART1 IDLE interrupt 觸發時設 1
- * main loop 可以用這個旗標決定要不要呼叫 usart1_try_read_line()，
- * 而不是不斷 polling rx_available()。
- */
-static volatile int rx_idle_flag = 0;
-
 /* RX 通知 callback：USART IDLE / DMA RX(HT/TC) ISR 觸發時呼叫（ISR 脈絡）。
  * 由 app 層用 usart1_set_rx_callback() 注入，driver 不認識 RTOS。 */
 static void (*s_rx_cb)(void) = 0;
@@ -149,7 +143,6 @@ void DMA2_Stream2_IRQHandler(void)
 
     if (lisr & (DMA_HTIF_STREAM2 | DMA_TCIF_STREAM2)) {
         DMA2->LIFCR = DMA_HTIF_STREAM2 | DMA_TCIF_STREAM2;  /* 清除已觸發的 flag */
-        rx_idle_flag = 1;  /* 與 USART IDLE ISR 共用同一個通知機制 */
         if (s_rx_cb) s_rx_cb();   /* 事件驅動：喚醒 console task（連續流、IDLE 還沒到時也能醒）*/
     }
 
@@ -170,7 +163,6 @@ void USART1_IRQHandler(void)
 
     if (sr & USART_SR_IDLE) {
         (void)USART1->DR;   /* 讀 DR 清除 IDLE flag（必須先讀 SR 再讀 DR）*/
-        rx_idle_flag = 1;   /* 通知 main loop：有新資料可以 parse */
         if (s_rx_cb) s_rx_cb();   /* 事件驅動：一段輸入結束就喚醒 console task */
     }
 
@@ -237,7 +229,6 @@ void usart1_init(uint32_t baudrate)
      * 若是二次呼叫 init（換 baudrate 等），rx_tail 可能停在舊值，不歸零會讓
      * available() / read_line() 算出錯誤的結果。 */
     rx_tail      = 0;
-    rx_idle_flag = 0;
 
     DMA2_Stream2->CR  = 0;
     while (DMA2_Stream2->CR & DMA_CR_EN) {}         /* 確保 disable 完成 */
@@ -430,16 +421,6 @@ usart1_status_t usart1_read_byte(uint8_t *b)
     *b      = rx_dma_buf[rx_tail];
     rx_tail = (uint8_t)((rx_tail + 1U) & RX_BUF_MASK);
     return USART1_OK;
-}
-
-
-int usart1_rx_idle_pending(void)
-{
-    if (rx_idle_flag) {
-        rx_idle_flag = 0;
-        return 1;
-    }
-    return 0;
 }
 
 
