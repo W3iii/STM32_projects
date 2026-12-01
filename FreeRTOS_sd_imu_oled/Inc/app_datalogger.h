@@ -36,8 +36,11 @@ typedef enum {
  * 所以直接翻到 DL_ERROR：Sensor 會停止取樣、Logger 不再嘗試寫入，
  * 使用者從 status / OLED 立刻看得到。
  *
+ * 進 DL_ERROR 的當下就卸載 volume，舊檔停在最後一次 f_sync（每秒一次），
+ * 之後的資料不救。
+ *
  * DL_ERROR 不是終點：Logger task 每秒呼叫 app_datalogger_recover()，
- * 重置卡、收拾舊檔、開新檔 log_NNN+1.csv 後回到 DL_LOGGING。卡起不來
+ * 從 CMD0 重新掛載、開新檔 log_NNN+1.csv 後回到 DL_LOGGING。卡起不來
  * 就留在 DL_ERROR 下一秒再試，直到使用者 stop。 */
 
 /* 狀態快照：給 Display / CLI status 一次取走，避免讀到半更新的欄位。 */
@@ -65,9 +68,9 @@ int app_datalogger_mount_retries(void);
 /* SD 是否已掛載。0 = 降級模式（CLI/OLED 可用，start 會失敗）。 */
 int app_datalogger_mounted(void);
 
-/* 沒掛載時重掛一次（只重掛，不開檔、不進 LOGGING）。DL_ERROR 留下、還沒
- * 收拾的舊檔歸 recover / stop 管，這裡不會動它。Logger task 定期呼叫，讓插
- * 回來的卡不必等人 start 就回到 READY。回傳 0=已掛載 / -1=沒掛上（原因在 mount_result）。 */
+/* 沒掛載時重掛一次（只重掛，不開檔、不動 state）。Logger task 在非 DL_ERROR
+ * 時定期呼叫，讓插回來的卡不必等人 start 就回到 READY。
+ * 回傳 0=已掛載 / -1=沒掛上（原因在 mount_result）。 */
 int app_datalogger_remount(void);
 
 /* IDLE 且已掛載時問卡還在不在（CMD13）；不在就卸載，交給 remount 接手。
@@ -82,13 +85,15 @@ uint32_t app_datalogger_remount_tries(void);
 /* 開新檔 log_NNN.csv、寫表頭、進 LOGGING。回傳 0=OK / <0=失敗。 */
 int app_datalogger_start(void);
 
-/* 從 DL_ERROR 恢復：重置卡 → 舊檔 f_close（救到失敗前最後一筆）→ 開新檔
- * → 回 DL_LOGGING 並喚醒 sensor。不在 DL_ERROR 時什麼都不做、回 0。
+/* 從 DL_ERROR 恢復：重新掛載（從 CMD0）→ 開新檔 → 回 DL_LOGGING 並喚醒
+ * sensor。不在 DL_ERROR 時什麼都不做、回 0。
  * Logger task 每秒自動呼叫；在 DL_ERROR 下 start 也走這條。
  * 回傳 0=OK / -1=卡或掛載起不來（原因在 mount_result）/ -2=開檔失敗（原因在 fres）。 */
 int app_datalogger_recover(void);
 
-/* f_sync + f_close、回 IDLE。回傳 0。 */
+/* f_sync + f_close、回 IDLE。LOGGING 與 DL_ERROR 都可以 stop。
+ * 回傳 0=收尾成功 / -1=資料沒完整落地：收尾寫入失敗（已卸載），或 session
+ * 早已因寫入失敗中斷（最後一次 f_sync 之後的資料不在卡上）。原因在 fres。 */
 int app_datalogger_stop(void);
 
 /* 寫一筆樣本（Logger task 呼叫）。LOGGING 時才真的寫；回傳 FatFs rc（0=OK）。

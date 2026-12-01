@@ -171,8 +171,8 @@ static void cli_status(int argc, char **argv)
     cli_label("mount");
     if (!app_datalogger_mounted() && st.state != DL_ERROR) {
         /* 降級模式：CLI/OLED/i2cscan 都還在，只是 start 會失敗。
-         * DL_ERROR 時 volume 是 SUSPENDED（mounted 也回 0），但那是恢復流程
-         * 中的暫態，不算。 */
+         * DL_ERROR 時出錯當下就卸載了（mounted 也回 0），但那是恢復流程
+         * 中的暫態，原因看下面的 write err。 */
         /* init step = sd_last_init_rc（1=CMD0 卡不在、3=ACMD41 卡在但起不來，
          * 0 = 卡沒問題、是 FatFs 那層掛不上）。開機報告有印，但之後的重探
          * 失敗以前只看得到 FRESULT 3，分不出「沒插」還是「插了起不來」。 */
@@ -287,6 +287,18 @@ static void cli_emit_line(const char *line)
     }
 }
 
+/* ls / dump / clear 共用：沒掛載就直接說，不進 FatFs。卸載後 FatFs 只會回
+ * FR_NOT_ENABLED(11)，印出來看不出是「沒卡 / 錄製出錯、恢復中」。
+ * 檢查到呼叫之間被卸載也無害：FatFs 一樣回 11，不會碰卡。 */
+static int cli_require_sd(void)
+{
+    if (app_datalogger_mounted()) {
+        return 1;
+    }
+    usart1_send_string("SD not mounted (see status)\r\n");
+    return 0;
+}
+
 /* 把一個 CSV 從卡讀回來印到 UART（沒讀卡機也能驗證）。
  *   dump        → 本次 session 剛錄/上一個檔（app_datalogger_filename()）
  *   dump <file> → 指定檔名（配 ls 用，可印上一輪開機留下的 log）
@@ -311,6 +323,9 @@ static void cli_dump(int argc, char **argv)
         }
     }
 
+    if (!cli_require_sd()) {
+        return;
+    }
     usart1_send_string("--- ");
     usart1_send_string(fn);
     usart1_send_string(" ---\r\n");
@@ -337,6 +352,9 @@ static void cli_ls(int argc, char **argv)
 {
     (void)argc;
     (void)argv;
+    if (!cli_require_sd()) {
+        return;
+    }
     uint32_t free_kb = 0;
     uint8_t  fres    = 0;
     int n = dl_list(cli_emit_file, &free_kb, &fres);
@@ -367,6 +385,9 @@ static void cli_clear(int argc, char **argv)
     (void)argv;
     if (app_datalogger_state() == DL_LOGGING) {
         usart1_send_string("stop first\r\n");
+        return;
+    }
+    if (!cli_require_sd()) {
         return;
     }
     uint32_t deleted = 0;

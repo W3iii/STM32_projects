@@ -474,7 +474,7 @@ sd_write_block 失敗一次
 |---|---|---|---|
 | ① driver | 上一筆還沒寫完就送下一個命令 | 每筆讀寫前先等卡 ready | `device_sdcard.c` `sd_wait_ready()` |
 | ② diskio | 偶發的單次失敗（busy 稍長、雜訊吃掉 response / token） | 同一個 sector 最多再寫 / 再讀 3 次 | `diskio.c` `disk_write()` / `disk_read()` |
-| ③ app | 卡真的卡死，重試救不回來 | 重置卡、收拾舊檔、開新檔、接著錄 | `app_datalogger.c` `app_datalogger_recover()` |
+| ③ app | 卡真的卡死，重試救不回來 | 當場卸載；從 CMD0 重新掛載、開新檔、接著錄 | `app_datalogger.c` `app_datalogger_recover()` |
 
 #### ① driver 層：命令前先等 ready
 
@@ -567,39 +567,48 @@ for (int r = 0; rc != SD_OK && r < DISK_WRITE_RETRIES; r++) {
 一次 `app_datalogger_recover()`，直到成功或使用者 stop。
 
 ```
+write_sample / sync 失敗 → dl_fail_locked(fr)
+  ├─ vol_unmount_locked()：f_mount(NULL)，丟掉 FAT window、free cluster 數，s_fil 跟著失效
+  └─ state → DL_ERROR（s_fres、err_count 記下原因）
+
 recover()                                     （整段持有 spi1_lock）
   │
   ├─ state 已不是 DL_ERROR？ → 返回（別人恢復了，或使用者 stop 了）
-  │
-  ├─ vol_salvage_locked()：收拾舊檔（volume 必定是 SUSPENDED）
-  │     disk_initialize()  ← 只重置卡（CMD0 起），volume 不動
-  │       ├─ 卡沒起來 → 維持 SUSPENDED，舊檔留著，回 -1，下一秒再試
-  │       └─ 卡起來了 → f_close(&s_fil)
-  │             ├─ 成功：舊檔救到失敗前最後一筆 → MOUNTED
-  │             └─ 失敗：vol_unmount_locked() 卸載，丟掉可能不一致的快取 → UNMOUNTED
-  │
-  ├─ vol_mount_locked()：UNMOUNTED 才真的 f_mount；MOUNTED 什麼都不做；SUSPENDED 拒絕
+  ├─ vol_mount_locked()：f_mount(opt=1) → disk_initialize() → sd_init() 從 CMD0 重跑
+  │     └─ 卡沒起來 → 回 -1，下一秒再試（原因在 s_mount_res）
   ├─ 開新檔 log_NNN+1.csv、寫表頭
   └─ state → DL_LOGGING，s_recover_count++，喚醒 sensor
 ```
 
-**關鍵決策：重置卡用 `disk_initialize()`，不用 `f_mount()`。**
+**關鍵決策：不救舊檔，出錯當下就卸載。**
 
-直覺做法是 `f_close` → `f_mount(NULL)` → `f_mount(&fs)`，但卡卡死時 `f_close` 必定失敗，
-接著 `f_mount` 一換掉 volume，`s_fil` 就失效 —— `fp->buf` 裡沒寫出去的那個 sector、
-檔案長度、FAT 鏈全部跟著丟，舊檔只剩上一次 `f_sync`（每秒一次）的內容。
+舊檔停在最後一次 `f_sync`（每秒一次）。代價：
 
-反過來，先直接呼叫 `disk_initialize()` 只重置卡、volume 原封不動，再 `f_close`：
+| 損失 | 程度 |
+|---|---|
+| 最後一次 sync 之後的資料 | 最多約 1 秒（100 行）；失敗發生在 `f_sync` 裡時最多約 2 秒 |
+| lost cluster | FAT 已寫出、目錄項還沒更新的 cluster 被佔著，但沒有檔指向它。只浪費空間，chkdsk 可清，不會跟別的檔交叉鏈結 |
+| FSINFO 的剩餘空間 | 可能偏多。FatFs 只拿它當提示，配 cluster 一定查 FAT，不會配錯 |
 
-- `f_sync` **不看 `fp->err`**（只有 `f_read` / `f_write` 看，可在 `ff.c` 的 `f_sync` 確認），
-  它只透過 `validate()` 檢查 volume 有效且 `disk_status()` 沒有 `STA_NOINIT`。
-- FatFs 在寫入失敗時**保留 dirty 旗標**（`FA_DIRTY`、`fs->wflag` 都只在成功後才清），
-  所以卡恢復後，`f_close` 會把失敗的那個 sector、FAT、目錄項依序重寫一遍。
-- 結果：舊檔救到失敗前最後一筆。代價是最後一行可能只寫了半行（`f_printf` 的輸出
-  跨 sector 時，前半段已經進了 buffer）。
+好處是檔尾一定是完整的一行：sync 只發生在兩次 `f_printf` 之間，而一行（< 64B）
+在一次 `f_write` 裡寫完。
 
-`diskio.c` 的 `disk_initialize()` 每次都真的重跑 `sd_init()`（沒有「初始化過就跳過」的
-static 旗標），這是整個做法成立的前提。
+**曾經的做法：留著 volume 救舊檔（已拿掉）。** 寫入失敗時刻意不卸載，留著 `s_fil`
+和 dirty 快取（volume 狀態 `SUSPENDED`），恢復時先 `disk_initialize()` 只重置卡、
+volume 不動，再 `f_close` —— `f_sync` 不看 `fp->err`、FatFs 失敗時保留 dirty 旗標，
+所以能把失敗前最後一筆寫回去。救得到的就是上表那 1 秒，但留著一份跟卡對不上的
+快取，代價比它大：
+
+| 問題 | 原因 |
+|---|---|
+| **換卡會寫壞新卡** | 錄到一半拔卡、換卡（或拿去 PC 改過）插回，`f_close` 把舊 volume 的 FAT、目錄項寫到這張卡上。熱插拔偵測加進來之後，這從理論變成很容易踩到 |
+| **ls / dump / clear 會在背後重掛** | 自動恢復失敗過一次後 `disk_status` 是 `STA_NOINIT`，FatFs 的 `mount_volume` 看到就**就地重掛 `s_fs`**（`fs_type = 0`、作廢 window、`id++`），`s_fil` 從此 `FR_INVALID_OBJECT`，等於繞過了「唯一的 `f_mount`」 |
+| **ls 會卡住 8 秒** | 恢復還沒跑時，換 window 要先把 dirty FAT 寫回卡死的卡，走滿 ② 的重試 |
+| **clear 刪掉還開著的檔** | `FF_FS_LOCK = 0`，FatFs 不擋 |
+| **每個碰卡的地方都要記得規矩** | `remount` 不能在 `DL_ERROR` 掛、`start` 要改走 `recover`、`stop` 分兩條路加 `FR_INVALID_OBJECT` 特例…… |
+
+而原本要解決的「卡死在 busy」，靠的是從 CMD0 重新初始化（實測 stop 再 start 就好），
+這件事 `f_mount` 本來就會做，不需要救檔。
 
 **為什麼開新檔，不接回舊檔？** 斷線期間的樣本本來就沒了（sensor 只在 `LOGGING` 時取樣），
 接回去也是一個有斷層的檔。新檔起點乾淨，而且不依賴舊檔的 FAT / 目錄項最後到底寫成功
@@ -611,25 +620,26 @@ static 旗標），這是整個做法成立的前提。
 |---|---|
 | Logger 自動恢復，同時使用者按 start | `start()` 在 `DL_ERROR` 下直接呼叫 `recover()`。狀態**在 `spi1_lock` 內才檢查**，後到的那個看到已是 `LOGGING` 就返回，不會開兩個檔 |
 | 恢復開好新檔的同時使用者 stop | stop 先翻 `IDLE` 才等 `spi1_lock`，所以 recover 在鎖內看到 `IDLE` → 不翻回 `LOGGING`，**當場在鎖內**關掉新檔（放開鎖再關，可能誤關使用者接著 start 開的檔） |
-| stop 讀到 `DL_ERROR` 後、進鎖前，recover 剛好成功 | stop 用 `s_vol == VOL_SUSPENDED`（在鎖內才準）而不是進鎖前讀的 state 決定走哪條：不是 SUSPENDED 就正常 `f_sync` + `f_close` 新檔 |
+| stop 讀到 `DL_ERROR` 後、進鎖前，recover 剛好成功 | stop 不看進鎖前讀的 state，一律在鎖內 `f_sync` + `f_close`：新檔開著就正常收尾；沒有檔開著（已卸載或開檔失敗）FatFs 回 `FR_INVALID_OBJECT`，不碰卡 |
 
 鎖序沿用 §8：`spi1_lock` 在外、`s_state_mtx` 在內。
 
-**`DL_ERROR` 下的 stop 也改了。** 原本直接 `f_sync` + `f_close`，但卡多半還卡著，每個 sector
-都要走滿 ② 的重試，stop 會停十幾秒。現在 stop 也走 `vol_salvage_locked(give_up = 1)`：
-先重置卡，起得來就正常收尾，起不來就放棄舊檔、卸載 volume，立刻返回。
+**`DL_ERROR` 下的 stop。** 沒有檔要關，`f_sync` 直接回 `FR_INVALID_OBJECT`、立刻返回。
+仍回 `-1`（CLI 印 `FLUSH FAILED`），因為最後一次 sync 之後的資料確實不在卡上；錯誤
+已經在失敗當下計過，不重複計。`LOGGING` 下 stop 收尾失敗時也照 `dl_fail_locked` 的
+規矩卸載，不帶著 dirty 快取留在 MOUNTED；而且 `f_sync` 失敗就不再 `f_close`（它會再
+sync 一次，對卡死的卡等於再走滿一輪重試）。
 
-**volume 狀態機。** 掛載狀態原本是兩個 bool（`s_mounted`、`s_fil_orphan`），而
-`s_mounted = 0` 同時代表「真的沒掛」和「卡出錯、volume 刻意留著等救舊檔」，結果每個
-會 `f_mount` 的地方都得自己記得「DL_ERROR 時不能掛」。現在收成一個三態 `s_vol`，
-轉換只發生在四支函式裡（呼叫端都持有 `spi1_lock`）：
+**volume 狀態機。** 兩態 `s_vol`，轉換只發生在兩支函式裡（呼叫端都持有 `spi1_lock`）：
 
 | 函式 | 轉換 | 誰呼叫 |
 |---|---|---|
-| `vol_mount_locked()` | UNMOUNTED → MOUNTED（唯一的 `f_mount(&s_fs)`；SUSPENDED 時拒絕） | init、start、remount、recover |
-| `vol_unmount_locked(reason)` | 任何 → UNMOUNTED（唯一的 `f_mount(NULL)`） | check_card（拔卡）、salvage 失敗 |
-| `vol_suspend_locked(fres)` | MOUNTED → SUSPENDED，並翻 `DL_ERROR` | write_sample / sync 失敗 |
-| `vol_salvage_locked(give_up)` | SUSPENDED → MOUNTED 或 UNMOUNTED | recover（give_up=0）、stop（give_up=1） |
+| `vol_mount_locked()` | UNMOUNTED → MOUNTED（唯一的 `f_mount(&s_fs)`） | init、start、remount、recover |
+| `vol_unmount_locked(reason)` | MOUNTED → UNMOUNTED（唯一的 `f_mount(NULL)`） | check_card（拔卡）、`dl_fail_locked`（寫入 / sync 失敗）、stop 收尾失敗 |
+
+卸載之後 FatFs 那邊 `FatFs[0] = NULL`，任何 API 都直接回 `FR_NOT_ENABLED`，**不會自動
+重掛**，所以 ls / dump / clear 不需要特別防。CLI 只是先看 `app_datalogger_mounted()`，
+印 `SD not mounted` 而不是看不懂的 FRESULT 11。
 
 ### 10.5 可觀測性：status 重新分組
 
@@ -721,7 +731,8 @@ static 旗標），這是整個做法成立的前提。
 | **根因是供電，軟體只是止血** | 每次卡死仍會掉幾秒資料。正解是獨立 3.3V、SD 座旁加 10~100µF 電容、模組有 LDO 的接 5V |
 | **斷線期間不取樣** | sensor 只在 `LOGGING` 時取樣，`DL_ERROR` 到恢復之間的樣本不存在。要保住得在 RAM 做環形緩衝，代價是記憶體 |
 | **OLED 會凍住** | ② 最壞約 8s；③ 每次嘗試 `sd_init()` 的 ACMD41 最多 1.5s，都在 `spi1_lock` 內。卡健康時不發生。嫌久可把 `DISK_WRITE_RETRIES` 降到 1~2 |
-| **最後一行可能半行** | 救回的舊檔結尾可能是不完整的 CSV 行，解析端要容忍 |
+| **每次中斷掉約 1 秒** | 不救舊檔，最後一次 `f_sync` 之後的資料不在檔裡（§10.4 ③）。嫌多可把 `LOGGER_SYNC_MS` 調小，代價是更常寫 FAT / 目錄 sector |
+| **卡滿會被當成寫入失敗** | `f_write` 配不到 cluster 時回 `FR_OK` 但寫不足，FatFs 不鎖；`f_printf` 回 -1，app 一樣進 `DL_ERROR`（`fres` = 0）。之後每秒恢復都能開新檔（建目錄項不需要資料 cluster），寫第一筆又失敗 —— 推測會每秒多一個空檔，未實測。該分辨出卡滿、停在不自動恢復的狀態 |
 | **極少數情況留下只有表頭的檔** | 恢復與 stop 正好撞在同一瞬間時（§10.4 併發表第二列），無害 |
 
 > **面試可以講的點：** 這是「分層吸收失敗」的完整例子 —— 每層只處理自己看得懂的失敗，
@@ -800,6 +811,6 @@ static 旗標），這是整個做法成立的前提。
 21. 寫入失敗為什麼會毀掉整個 session？ -> FatFs ABORT 把錯誤鎖進 `fp->err`（§10.3）
 22. 重試前為什麼一定要先等 ready？ -> busy 的 `0x00` 會被誤判成 `R1 = 0x00`（§10.4 ①）
 23. 重寫同一個 sector 安全嗎？換成多 block 呢？ -> 單 block 冪等；CMD25 要先送 `0xFD`（§10.4 ②）
-24. 恢復時為什麼用 `disk_initialize()` 而不是 `f_mount()`？ -> 保住 volume，`f_close` 才能把
-    dirty sector 寫回去；`f_sync` 不看 `fp->err`（§10.4 ③）
+24. 寫入失敗後為什麼不救舊檔？ -> 救得到的只有最後約 1 秒；留著跟卡對不上的快取，
+    換卡會寫壞新卡、FatFs 的自動重掛會在背後作廢 `s_fil`（§10.4 ③）
 25. 你怎麼驗證一條平常走不到的錯誤路徑？ -> 調短逾時做真實的故障注入 + 拿掉 ① 當對照組（§10.6）

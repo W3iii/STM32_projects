@@ -578,7 +578,7 @@ static void display_task(void *arg)
         } else if (!s_mpu_ok) {
             ssd1306_draw_string(0, 16, "NO MPU");
         } else if (!app_datalogger_mounted()) {
-            /* 掛載失敗（開機三次沒過，或 DL_ERROR 下 stop 放棄舊檔後卸載）。
+            /* 掛載失敗（開機三次沒過、拔卡，或寫入失敗卸載後還沒重掛回來）。
              * 不能只靠 bootstrap 畫的 FS FAIL：本 task 每 100ms 重畫，會立刻
              * 蓋掉。條件跟 CLI status 的 NOT MOUNTED 一致（DL_ERROR 時 mounted
              * 也是 0，但那是恢復中的暫態，上面已先攔下）；start 重掛成功後自動
