@@ -6,8 +6,12 @@
  *  只透過 spi1_lock()/i2c1_lock() 這些具名函式使用，換到 bare-metal 時
  *  只要改連 bus_port_baremetal.c（no-op / 關中斷版）即可，其餘檔案不動。
  *
- *  兩支鎖彼此獨立，沒有任何路徑會同時持有兩支（SPI 的使用者不碰 I2C，
- *  反之亦然），所以不需要定義鎖序、也不會 ABBA 死鎖。
+ *  三支鎖（SPI1 / I2C1 / ADC）彼此獨立，沒有任何路徑會同時持有兩支，
+ *  所以不需要定義鎖序、也不會 ABBA 死鎖。容易誤以為巢狀的兩處：
+ *    - Display：i2c1（INA219、MPU 重探）放開之後才拿 spi1 畫 OLED；
+ *      spi1 內讀的 app_tasks_get_power() 是 critical section，不是 mutex。
+ *    - Sensor：i2c1 放開之後才讀晶片溫度（tempsensor 內部拿 adc）。
+ *  新增使用者時要維持這個性質；真的需要同時持有，就得先定義鎖序。
  */
 
 #include "bus_port.h"
