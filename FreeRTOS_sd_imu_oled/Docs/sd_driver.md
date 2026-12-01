@@ -342,7 +342,7 @@ Flash 才放行。檢查不過就不啟動 DMA、回 `-1`，SD 寫入因此走�
 |---|---|
 | `disk_status` | 回 `s_stat`（`STA_NOINIT` 旗標） |
 | `disk_initialize` | 呼叫 `sd_init()`，成功則清 `STA_NOINIT`；回傳碼存進 `sd_last_init_rc` 供診斷 |
-| `disk_read` / `disk_write` | **for 迴圈逐 sector** 呼叫 `sd_read_block` / `sd_write_block`；`disk_write` 每個 sector 失敗後最多再重試 3 次（§10.4） |
+| `disk_read` / `disk_write` | **for 迴圈逐 sector** 呼叫 `sd_read_block` / `sd_write_block`；每個 sector 失敗後最多再重試 3 次（§10.4） |
 | `disk_ioctl` | **只實作 `CTRL_SYNC`，且是空操作** |
 | `get_fattime` | 固定值（`FF_FS_NORTC == 1` 時其實不會被呼叫） |
 
@@ -397,7 +397,7 @@ sd_write_block 的 5 個失敗點
 
 三個設計細節：
 
-1. **成功時刻意不清掉。** 失敗後通常還有成千上萬次成功寫入，清掉就查不到了。要判斷快照是否有效，看 `err_count` 和 `sd_write_retries`（重試成功時只有後者會動，見 §10.5）。
+1. **成功時刻意不清掉。** 失敗後通常還有成千上萬次成功寫入，清掉就查不到了。要判斷快照是否有效，看 `err_count` 和 `sd_write_retries` / `sd_read_retries`（重試成功時只有後兩者會動，見 §10.5）。
 2. **寫入順序是 byte/blk 先、err 最後。** 這樣 CLI 看到 `err != 0` 時，另兩個欄位一定已經更新完。
 3. **`spi1_send_buffer()` 的兩種失敗用 `dma_mem_ok()` 回頭分類。** 它對「位址被擋」和「DMA 逾時」都回 `-1`，但一個要改程式、一個要查硬體，壓成同一碼等於丟掉最有用的線索。
 
@@ -473,7 +473,7 @@ sd_write_block 失敗一次
 | 層 | 擋什麼 | 機制 | 位置 |
 |---|---|---|---|
 | ① driver | 上一筆還沒寫完就送下一個命令 | 每筆讀寫前先等卡 ready | `device_sdcard.c` `sd_wait_ready()` |
-| ② diskio | 偶發的單次失敗（busy 稍長、雜訊吃掉 response） | 同一個 sector 最多再寫 3 次 | `diskio.c` `disk_write()` |
+| ② diskio | 偶發的單次失敗（busy 稍長、雜訊吃掉 response / token） | 同一個 sector 最多再寫 / 再讀 3 次 | `diskio.c` `disk_write()` / `disk_read()` |
 | ③ app | 卡真的卡死，重試救不回來 | 重置卡、收拾舊檔、開新檔、接著錄 | `app_datalogger.c` `app_datalogger_recover()` |
 
 #### ① driver 層：命令前先等 ready
@@ -544,6 +544,22 @@ for (int r = 0; rc != SD_OK && r < DISK_WRITE_RETRIES; r++) {
 
 計數器放在 `device_sdcard.c` 而不是 `diskio.c`：CLI 刻意不 include `ff.h`，而
 `sd_last_init_rc` 已經是「driver 定義、diskio 設定」的先例。
+
+**讀取也要重試。** 錄製只往檔尾追加，不讀資料 sector（`f_write` 在
+`fptr >= objsize` 時跳過讀取），但 FatFs 的 `fs->win` —— FAT、目錄項、FSINFO
+共用的那一個 512B window —— 每換一次 sector 就要 `disk_read`：
+
+| 時機 | window 原本在 | 讀卡？ |
+|---|---|---|
+| 平常的 `f_sync`（每秒） | 目錄 sector | 不讀 |
+| 寫滿一個 cluster，`create_chain` | 目錄或 FSINFO | 讀 FAT sector |
+| 配完 cluster 後第一次 `f_sync` | FAT | 寫回 FAT1+FAT2，讀目錄 sector；之後寫 FSINFO，window 停在 FSINFO |
+| 再下一次 `f_sync` | FSINFO | 讀目錄 sector |
+
+每配一個 cluster 約讀 3 次。`create_chain` 那次讀失敗會讓 `f_write` 鎖死 `fp->err`，
+跟寫入失敗一樣。以前 `disk_read` 沒有重試，寫入那邊三次重試換來的防護等於被讀取
+繞過。現在用同一套迴圈（`DISK_READ_RETRIES` = 3，計數 `sd_read_retries`）；
+重讀沒有副作用。最壞每次嘗試 = 等 ready 1s + 等 token 200ms，4 次約 5s。
 
 #### ③ app 層：自動恢復
 
@@ -632,7 +648,7 @@ static 旗標），這是整個做法成立的前提。
 [sd card]                      ← 卡健不健康（由上往下嚴重度遞減）
   mount     ok
   write err 1
-  retry     3
+  retry     wr 3  rd 0
   recovered 1
   last err  not ready before cmd  byte 0x00  block 16384
 [i2c]                          ← MPU6050 / INA219 那條匯流排
@@ -661,7 +677,7 @@ static 旗標），這是整個做法成立的前提。
 | `wr CMD24 R1`，byte `0x01` / `0x05` | 卡退回 idle state，電源瞬斷，重試救不回來，要靠 ③ |
 | `wr resp rejected` / `wr busy timeout` | 寫入本身失敗，偶發是雜訊、連續是供電 |
 | `wr buf not DMA-able` | buffer 在 CCM，改程式（§8） |
-| `rd ...` | 讀取失敗，`disk_read` 沒有重試（§10.7） |
+| `rd ...` | 讀取失敗。`retry rd` 在動 = 被 ② 吸收；`write err` 也動了 = 4 次都失敗 |
 
 `last err` 的顯示條件從「`err_count != 0`」改成「`err_count` 或 `retry` 非 0」：
 重試成功時 `err_count` 不會動，舊條件會把被吸收的錯誤現場藏起來。
@@ -705,7 +721,6 @@ static 旗標），這是整個做法成立的前提。
 | **根因是供電，軟體只是止血** | 每次卡死仍會掉幾秒資料。正解是獨立 3.3V、SD 座旁加 10~100µF 電容、模組有 LDO 的接 5V |
 | **斷線期間不取樣** | sensor 只在 `LOGGING` 時取樣，`DL_ERROR` 到恢復之間的樣本不存在。要保住得在 RAM 做環形緩衝，代價是記憶體 |
 | **OLED 會凍住** | ② 最壞約 8s；③ 每次嘗試 `sd_init()` 的 ACMD41 最多 1.5s，都在 `spi1_lock` 內。卡健康時不發生。嫌久可把 `DISK_WRITE_RETRIES` 降到 1~2 |
-| **`disk_read` 沒有重試** | `f_write` 配置新 cluster 時會讀 FAT sector，讀失敗一樣鎖死 `fp->err`（由 ③ 兜底）。補法是同一套迴圈 |
 | **最後一行可能半行** | 救回的舊檔結尾可能是不完整的 CSV 行，解析端要容忍 |
 | **極少數情況留下只有表頭的檔** | 恢復與 stop 正好撞在同一瞬間時（§10.4 併發表第二列），無害 |
 
@@ -732,7 +747,6 @@ static 旗標），這是整個做法成立的前提。
 | 8 | **`SD_BAUD_FAST` 保守設在 2.6MHz** | 低於 SPI 模式上限（25MHz） | 麵包板的保守值；線路乾淨可改 BR=3（5.25MHz）起跳測 |
 | 9 | **data response token 單讀一個 byte** | 規格上它緊接資料封包，但若卡慢一個 byte，`0xFF & 0x1F != 0x05` 會誤判成寫入失敗（資料其實已寫入）。現在至少看得出來了：`status` 會顯示 `wr resp rejected (byte 0xFF)` | 加 8 次上限的掃 `0xFF` 迴圈，成本約 25us |
 | 10 | **寫入 buffer 不能在 CCM**（§8） | task 的 local 陣列丟進 `f_write`（>=512B）會被 `dma_mem_ok()` 擋下回 `-1`。目前 `FIL`/`FATFS` 都是 static 所以安全，但這是呼叫端要記住的約束 | 已有執行期檢查且走正規錯誤路徑；要徹底解決得在 driver 內部加一個主 SRAM 的 bounce buffer（代價是多 512B 與一次 memcpy） |
-| 11 | **`disk_read` 沒有重試** | 讀 FAT sector 偶發失敗一樣會鎖住 `fp->err`（§10.7） | 用 `disk_write` 同一套迴圈 |
 
 ### 文件待修
 

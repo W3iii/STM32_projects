@@ -29,6 +29,18 @@
  * spi1_lock（OLED 會停住）。卡真的死了才會走到這麼久。 */
 #define DISK_WRITE_RETRIES  3
 
+/* disk_read 每個 block 失敗後再重試幾次（不含第一次）。
+ *
+ * 錄製中雖然只往檔尾追加、不讀資料 sector，但 FatFs 的 fs->win（FAT /
+ * 目錄項 / FSINFO 共用的那一個 sector window）每次換 sector 都要讀：配新
+ * cluster 讀 FAT、f_sync 讀目錄項，每個 cluster 約 3 次。以前這裡沒有重試，
+ * 一次雜訊（假 token、token 逾時）就讓 f_write 鎖死 fp->err 或 f_sync 失敗，
+ * 寫入那邊三次重試換來的防護等於被讀取這邊繞過。重讀同一個 block 沒有
+ * 副作用；重試前 sd_read_block 一樣會先 wait_ready。
+ *
+ * 最壞情況：每次嘗試 = 等 ready 1s + 等 token 200ms，4 次約 5s。 */
+#define DISK_READ_RETRIES   3
+
 /* 目前磁碟狀態。FatFs 靠 STA_NOINIT 判斷有沒有初始化過。 */
 static volatile DSTATUS s_stat = STA_NOINIT;
 
@@ -66,7 +78,15 @@ DRESULT disk_read(BYTE pdrv, BYTE *buff, LBA_t sector, UINT count)
         return RES_NOTRDY;
     }
     for (UINT i = 0; i < count; i++) {
-        if (sd_read_block((uint32_t)sector + i, buff + i * SD_BLOCK_SIZE) != SD_OK) {
+        uint32_t blk = (uint32_t)sector + i;
+        BYTE    *dst = buff + i * SD_BLOCK_SIZE;
+        uint8_t  rc  = sd_read_block(blk, dst);
+
+        for (int r = 0; rc != SD_OK && r < DISK_READ_RETRIES; r++) {
+            sd_read_retries++;
+            rc = sd_read_block(blk, dst);
+        }
+        if (rc != SD_OK) {
             return RES_ERROR;
         }
     }

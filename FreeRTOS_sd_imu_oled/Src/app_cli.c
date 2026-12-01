@@ -203,10 +203,13 @@ static void cli_status(int argc, char **argv)
     }
     usart1_send_string("\r\n");
 
-    /* disk_write 重試成功不會動 err_count —— 沒有這行，被吸收掉的偶發錯誤
-     * 永遠看不到，卡在邊緣也毫無預警。 */
+    /* disk_write / disk_read 重試成功不會動 err_count —— 沒有這行，被吸收掉
+     * 的偶發錯誤永遠看不到，卡在邊緣也毫無預警。 */
     cli_label("retry");
+    usart1_send_string("wr ");
     cli_print_u32(sd_write_retries);
+    usart1_send_string("  rd ");
+    cli_print_u32(sd_read_retries);
     usart1_send_string("\r\n");
 
     /* 自動恢復成功的次數：非 0 代表錄製中斷過、被接回來了，CSV 會分成好幾個
@@ -218,7 +221,8 @@ static void cli_status(int argc, char **argv)
     /* FRESULT 只說「磁碟錯了」，分不出卡被拔、供電不穩、buffer 誤放 CCM 還是
      * 線路雜訊。driver 在失敗當下留了現場（device_sdcard.h 的 SD_IO_*）。
      * err 和 retry 都是 0 時那份快照沒有意義，不印。 */
-    if ((st.err_count != 0 || sd_write_retries != 0) && sd_last_io_err != SD_IO_OK) {
+    if ((st.err_count != 0 || sd_write_retries != 0 || sd_read_retries != 0)
+        && sd_last_io_err != SD_IO_OK) {
         cli_label("last err");
         usart1_send_string(sd_io_err_str(sd_last_io_err));
         usart1_send_string("  byte ");

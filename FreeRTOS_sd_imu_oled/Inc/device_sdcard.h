@@ -75,6 +75,7 @@ extern volatile uint32_t sd_last_io_blk;   /* 出事的 block 號              *
  * 重試成功時 err_count 不會動，所以這個值非 0 而 err_count == 0，代表
  * 「有出過事但被吸收了」—— 那份 sd_last_io_* 快照這時也有意義。 */
 extern volatile uint32_t sd_write_retries;
+extern volatile uint32_t sd_read_retries;   /* 同上，disk_read 的重試 */
 
 /* SD_IO_* 的短字串（給 CLI 印）。未知值回 "?"。 */
 const char *sd_io_err_str(uint8_t code);

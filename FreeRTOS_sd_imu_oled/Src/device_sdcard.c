@@ -105,6 +105,7 @@ volatile uint8_t  sd_last_io_err  = SD_IO_OK;
 volatile uint8_t  sd_last_io_byte = 0;
 volatile uint32_t sd_last_io_blk  = 0;
 volatile uint32_t sd_write_retries = 0;
+volatile uint32_t sd_read_retries  = 0;
 
 /* 記一次 I/O 失敗。寫入順序刻意把 err 放最後：先備好 byte/blk，最後才讓
  * err 變成非 0，這樣 CLI 看到 err != 0 時另外兩個欄位一定已經是對的。 */
