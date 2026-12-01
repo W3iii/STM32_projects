@@ -631,20 +631,18 @@ static void display_task(void *arg)
 }
 
 /* ───────────────── Console / Button tasks ───────────────── */
-/* start/stop 切換（CLI 與按鈕共用）。OLED 由 Display task 反映，這裡補 UART 回饋。 */
+/* 按鈕的 start/stop 切換。回饋只靠 OLED（Display task 反映 state、NO MPU、
+ * !ERR、NO SD）。
+ *
+ * 刻意不印 UART：usart1_send_* 是逐 byte 輪詢 TXE、沒有鎖，UART 的唯一
+ * 使用者應該是 Console task。Button task 自己印的話，跟正在輸出的 CLI
+ * （status、dump 一印就是幾百行）會在 byte 層級交錯，兩邊的輸出都被切碎。 */
 static void toggle_logging(void)
 {
     if (app_datalogger_state() == DL_LOGGING) {
         app_datalogger_stop();
-        usart1_send_string("\r\n[BTN] stopped\r\n> ");
-    } else if (!s_mpu_ok) {
-        usart1_send_string("\r\n[BTN] start failed: no MPU6050\r\n> ");
-    } else if (app_datalogger_start() == 0) {
-        usart1_send_string("\r\n[BTN] started: ");
-        usart1_send_string(app_datalogger_filename());
-        usart1_send_string("\r\n> ");
-    } else {
-        usart1_send_string("\r\n[BTN] start failed\r\n> ");
+    } else if (s_mpu_ok) {
+        app_datalogger_start();     /* DL_ERROR 時會走 recover */
     }
 }
 
