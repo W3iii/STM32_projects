@@ -16,7 +16,8 @@
  *  兩個已知的量測邊界（刻意接受，換取零額外 task 與極短的 hot path）：
  *    - PendSV 的組語 context save/restore 沒被括起來（它在 trace hook 之外），
  *      那幾十個 cycle 會落在 task 的切片裡。
- *    - ISR 巢狀只認最外層那一次進出（見 cpustats_isr_enter 的註解）。
+ *    - ISR 呼叫 portYIELD_FROM_ISR() 之後到 handler 結束那幾行會落在 task 的
+ *      切片裡（見 cpustats_isr_enter 上方的註解）。
  *
  *  Created on: Aug 20, 2026
  *      Author: xushu
@@ -44,9 +45,11 @@ static inline uint32_t cpustats_cnt(void)
 }
 
 /* ───────────── hot path 狀態（PendSV / ISR 脈絡更新）─────────────
- * 這些只在「中斷被遮蔽」的情境下被改：trace hook 跑在 vTaskSwitchContext
- * 內（basepri 已擋掉 prio >= 5 的 IRQ，本專案的 app IRQ 都是 6），
- * ISR hook 跑在同優先權的 ISR 裡（彼此不會互相搶）。故不需額外上鎖。 */
+ * 這些只在「中斷被遮蔽」的情境下被改：
+ *   - trace hook 跑在 vTaskSwitchContext 內，basepri 已擋掉 prio >= 5 的 IRQ。
+ *   - ISR hook 自己把 basepri 拉到 MAX_SYSCALL(5)。不能再靠「app IRQ 同優先權、
+ *     彼此不搶」：I2C1 是 prio 5，會打斷 prio 6 的 USART / DMA / EXTI。
+ *   - 取快照的 cpustats_snapshot 用 taskENTER_CRITICAL，一樣是 basepri = 5。 */
 static volatile uint32_t s_acc[CPUSTATS_SLOTS];          /* 各 slot 累計 counter */
 static void    *volatile s_handle[CPUSTATS_TASK_SLOTS];
 static char              s_name[CPUSTATS_TASK_SLOTS][CPUSTATS_NAME_LEN];
@@ -62,6 +65,7 @@ static volatile uint8_t  s_started;
 
 static volatile uint32_t s_isr_in_slice; /* 本切片內累積的 ISR 時間 */
 static volatile uint8_t  s_isr_active;
+static volatile uint32_t s_isr_owner;    /* 開始這段計時的 ISR（IPSR 例外編號）*/
 static volatile uint32_t s_isr_t0;
 
 /* ───────────── 取樣器狀態（只在 task 脈絡碰）─────────────
@@ -154,40 +158,59 @@ void cpustats_switched_in(void *tcb)
  * ISR 進出 —— ISR_PORT_ENTER/EXIT 巨集的實作，由 isr_port_config.h 接上。
  * driver 只認巨集，不認本模組；沒有 config 檔的專案巨集為空，這兩支不會被連結。
  *
- * 用「一個 active 旗標」而不是巢狀深度計數，是為了容忍不成對呼叫：
- * portYIELD_FROM_ISR() 內含 traceISR_EXIT()，而本專案的 ISR 是透過 callback
- * 間接呼叫它的（app_tasks.c 的 on_uart_rx_isr / on_button_isr），而且好幾支
- * ISR 有「flag 沒設就直接 return」的早退路徑。深度計數只要漏掉一次配對就會
- * 永久失衡；旗標版本則是進多了不算、出多了忽略，自我修復。
+ * 巢狀：enter 記下開始計時的是哪支 ISR（owner），只有 owner 的 exit 才結算。
+ * I2C1(prio 5) 打斷 prio 6 的 ISR 時，I2C 的 enter / exit 都不動，回到外層的
+ * exit 才把整段算進 [ISR]。
  *
- * 代價：巢狀時只認最外層那一次進入到最內層那一次離開。本專案唯一的巢狀情境是
- * app IRQ(prio 6) 打斷 SysTick(prio 15)，此時 SysTick 的尾巴會被算進 task。
- * 量級是幾微秒，可接受。
+ * 多出來的 exit 會被忽略：callback 裡的 portYIELD_FROM_ISR() 自帶
+ * traceISR_EXIT()，會先結算（之後到 handler 結束那幾行算進 task），handler
+ * 最後的 ISR_PORT_EXIT() 就落空。漏掉 exit 則不行，[ISR] 會停止累計 ——
+ * 每條 return 路徑都要走到 ISR_PORT_EXIT()（isr_port.h 的使用約定）。
+ *
+ * 遮中斷：I2C1(prio 5) 會打斷 prio 6 的 ISR，enter / exit 又都是
+ * read-modify-write，被插在中間就會重複計算或 lost update。basepri 拉到
+ * MAX_SYSCALL(5) 就擋得住；不能用 taskENTER_CRITICAL()，在 ISR 裡會踩
+ * configASSERT。
  */
+
+/* 目前執行中的例外編號（0 = thread mode；IRQn + 16 = 外部中斷）。 */
+static inline uint32_t cpustats_ipsr(void)
+{
+    uint32_t ipsr;
+    __asm volatile ("mrs %0, ipsr" : "=r" (ipsr));
+    return ipsr;
+}
+
 void cpustats_isr_enter(void)
 {
-    if (!s_isr_active) {
+    UBaseType_t mask = portSET_INTERRUPT_MASK_FROM_ISR();
+
+    if (!s_isr_active) {                  /* 已在計時 = 巢狀進來的，不動 */
         s_isr_active = 1;
+        s_isr_owner  = cpustats_ipsr();
         s_isr_t0     = cpustats_cnt();
     }
+
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
 }
 
 void cpustats_isr_exit(void)
 {
-    uint32_t d;
+    UBaseType_t mask = portSET_INTERRUPT_MASK_FROM_ISR();
 
-    if (!s_isr_active) {
-        return;                           /* 沒配對的 exit，忽略 */
+    /* 只有一個出口：中途 return 會漏掉恢復 basepri。
+     * 沒在計時（多出來的 exit）或不是 owner（巢狀進來的 ISR）：忽略。 */
+    if (s_isr_active && (s_isr_owner == cpustats_ipsr())) {
+        uint32_t d = cpustats_cnt() - s_isr_t0;
+
+        s_isr_active = 0;
+        if (d <= CPUSTATS_ISR_MAX) {      /* 超過上限：當成計數器亂掉，整筆丟棄 */
+            s_isr_in_slice           += d;    /* 結算切片時要從 task 扣掉 */
+            s_acc[CPUSTATS_SLOT_ISR] += d;
+        }
     }
-    s_isr_active = 0;
 
-    d = cpustats_cnt() - s_isr_t0;
-    if (d > CPUSTATS_ISR_MAX) {
-        return;
-    }
-
-    s_isr_in_slice           += d;        /* 結算切片時要從 task 扣掉 */
-    s_acc[CPUSTATS_SLOT_ISR] += d;
+    portCLEAR_INTERRUPT_MASK_FROM_ISR(mask);
 }
 
 /* ═════════════════════ 取樣與查詢（task 脈絡）═════════════════════ */

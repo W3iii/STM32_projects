@@ -29,9 +29,10 @@
  *
  *  ── 使用約定 ──
  *  在 IRQ handler 的最開頭放 ISR_PORT_ENTER()、最後面放 ISR_PORT_EXIT()，
- *  所有 return 路徑都要走到 EXIT。實作端必須容忍不成對呼叫（進多了不算、
- *  出多了忽略），因為 FreeRTOS 的 portYIELD_FROM_ISR() 內含 traceISR_EXIT()，
- *  會產生額外的 exit —— 詳見 app_cpu_stats.c 的說明。
+ *  所有 return 路徑都要走到 EXIT —— 漏掉 EXIT，ISR 時間就不再累計，而且
+ *  看不出來。多出來的 EXIT 沒關係，實作端會忽略：FreeRTOS 的
+ *  portYIELD_FROM_ISR() 內含 traceISR_EXIT()，本來就會多一次 —— 詳見
+ *  app_cpu_stats.c 的說明。
  *
  *  Created on: Aug 20, 2026
  *      Author: xushu

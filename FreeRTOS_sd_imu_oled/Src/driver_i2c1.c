@@ -232,10 +232,15 @@ void i2c1_init(void)
      * polling 路徑完全不受影響 —— 中斷只在 async 交易期間才會被打開。
      *
      * 優先權必須 >= configLIBRARY_MAX_SYSCALL_INTERRUPT_PRIORITY(=5)，因為
-     * ISR 會透過 i2c1_xfer_signal() 呼叫 ...FromISR()。設 6，與 EXTI0 /
-     * USART1 / DMA2_Stream2 一致。 */
-    NVIC_SetPriority(IRQ_I2C1_EV, 6);
-    NVIC_SetPriority(IRQ_I2C1_ER, 6);
+     * ISR 會透過 i2c1_xfer_signal() 呼叫 ...FromISR()。設 5：能呼叫 FromISR
+     * 的最高一級，比 EXTI0 / USART1 / DMA 的 6 高一級。I2C 交易的每一步都要
+     * ISR 推進，被 prio 6 的 ISR 擋住時 bus 就拉住 SCL 停著等；設 5 就能直接
+     * 搶進去。kernel 的 critical section（basepri = 5）照樣擋得住它。
+     *
+     * 代價：它會巢狀打斷 prio 6 的 ISR，所以 ISR_PORT_ENTER/EXIT 的實作
+     * （app_cpu_stats.c）不能再假設 ISR 之間不互搶，要自己遮中斷。 */
+    NVIC_SetPriority(IRQ_I2C1_EV, 5);
+    NVIC_SetPriority(IRQ_I2C1_ER, 5);
     NVIC_EnableIRQ(IRQ_I2C1_EV);
     NVIC_EnableIRQ(IRQ_I2C1_ER);
 }
