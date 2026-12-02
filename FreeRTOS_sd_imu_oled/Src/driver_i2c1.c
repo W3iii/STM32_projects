@@ -735,9 +735,19 @@ i2c_status_t i2c1_bus_recovery(void)
     GPIOB->MODER |=  (GPIO_MODER_OUTPUT << (8 * 2));
     GPIOB->MODER &= ~(0x3U << (9 * 2));
     GPIOB->MODER |=  (GPIO_MODER_OUTPUT << (9 * 2));
-    /* OTYPER 在 gpio_init 已設 open-drain，SDA 拉高靠 pull-up */
-    GPIOB->ODR |= (1U << 9);    /* SDA 放開（high）*/
-    GPIOB->ODR |= (1U << 8);    /* SCL 放開（high）*/
+    /* OTYPER 在 gpio_init 已設 open-drain，SDA 拉高靠 pull-up。
+     *
+     * 腳位一律用 BSRR，不用 `ODR |=` / `ODR &=`：GPIOB 上還有 SD 的 CS（PB10）、
+     * OLED 的 DC / RES（PB0、PB1），由 spi1_lock 保護，跟這裡的 i2c1_lock 是
+     * 不同支鎖。ODR 的讀-改-寫如果被 SPI 那邊的 task 插在中間，寫回去的就是
+     * 舊的 CS 值 —— SD 交易做到一半 CS 被拉高。BSRR 只動指定的 bit，一次寫入
+     * 就完成，不會碰到別人的腳。recovery 現在會在 Display / Sensor 裡自動發生，
+     * 更不能留這個洞。
+     *
+     * MODER 仍然是讀-改-寫，但執行期間只有這裡會改 GPIOB 的 MODER（SD / OLED /
+     * USART 的腳位只在開機時設定），所以沒有人跟它搶。 */
+    GPIOB->BSRR = (1U << 9);             /* SDA 放開（high）*/
+    GPIOB->BSRR = (1U << 8);             /* SCL 放開（high）*/
     short_delay();
 
     /* 3. SCL 必須真的回到 high 才有得搖。slave 把 SCL 拉住不放（clock
@@ -764,9 +774,9 @@ i2c_status_t i2c1_bus_recovery(void)
      *    緊接著的 who_am_i 卻讀回 0x68。 */
     i2c_status_t result = (GPIOB->IDR & (1U << 9)) ? I2C_OK : I2C_ERR_BUS;
     for (int i = 0; (i < 9) && (result != I2C_OK); i++) {
-        GPIOB->ODR &= ~(1U << 8);   /* SCL low：slave 在這個邊緣更新 SDA */
+        GPIOB->BSRR = (1U << (8 + 16));     /* SCL low：slave 在這個邊緣更新 SDA */
         short_delay();
-        GPIOB->ODR |=  (1U << 8);   /* SCL high */
+        GPIOB->BSRR = (1U << 8);            /* SCL high */
         short_delay();
 
         if (!(GPIOB->IDR & (1U << 8))) {
@@ -779,13 +789,13 @@ i2c_status_t i2c1_bus_recovery(void)
     }
 
     /* 5. 產生一次 STOP condition（SDA 由 low → high 當 SCL high）*/
-    GPIOB->ODR &= ~(1U << 8);   /* SCL low */
+    GPIOB->BSRR = (1U << (8 + 16));     /* SCL low */
     short_delay();
-    GPIOB->ODR &= ~(1U << 9);   /* SDA low */
+    GPIOB->BSRR = (1U << (9 + 16));     /* SDA low */
     short_delay();
-    GPIOB->ODR |=  (1U << 8);   /* SCL high */
+    GPIOB->BSRR = (1U << 8);            /* SCL high */
     short_delay();
-    GPIOB->ODR |=  (1U << 9);   /* SDA high → STOP */
+    GPIOB->BSRR = (1U << 9);            /* SDA high → STOP */
     short_delay();
 
     /* 6. 重新 init I2C（gpio_init 會把腳位切回 AF mode）*/
@@ -945,13 +955,13 @@ int i2c1_inject_sda_stuck(uint8_t slave)
     GPIOB->MODER &= ~(0x3U << (9 * 2));
     GPIOB->MODER |=  (GPIO_MODER_OUTPUT << (9 * 2));
 
-    GPIOB->ODR |= (1U << 9) | (1U << 8);    /* idle：兩條都放開（open-drain）*/
+    GPIOB->BSRR = (1U << 9) | (1U << 8);     /* idle：兩條都放開（open-drain）*/
     short_delay();
 
     /* 2. START：SCL 保持 high 時 SDA high→low */
-    GPIOB->ODR &= ~(1U << 9);
+    GPIOB->BSRR = (1U << (9 + 16));
     short_delay();
-    GPIOB->ODR &= ~(1U << 8);
+    GPIOB->BSRR = (1U << (8 + 16));
     short_delay();
 
     /* 3. 送 addr + R 的 8 個 bit，MSB first。
@@ -959,22 +969,22 @@ int i2c1_inject_sda_stuck(uint8_t slave)
     uint8_t byte = (uint8_t)((slave << 1) | 1U);
     for (int i = 7; i >= 0; i--) {
         if (byte & (1U << i)) {
-            GPIOB->ODR |=  (1U << 9);
+            GPIOB->BSRR = (1U << 9);
         } else {
-            GPIOB->ODR &= ~(1U << 9);
+            GPIOB->BSRR = (1U << (9 + 16));
         }
         short_delay();
-        GPIOB->ODR |=  (1U << 8);
+        GPIOB->BSRR = (1U << 8);
         short_delay();
-        GPIOB->ODR &= ~(1U << 8);
+        GPIOB->BSRR = (1U << (8 + 16));
         short_delay();
     }
 
     /* 4. 第 9 個 clock = ACK。master 放開 SDA 交給 slave，拉 high SCL
      *    取樣後就「停手」—— 不給下降沿，slave 只能一直拉著 SDA。 */
-    GPIOB->ODR |= (1U << 9);
+    GPIOB->BSRR = (1U << 9);
     short_delay();
-    GPIOB->ODR |= (1U << 8);
+    GPIOB->BSRR = (1U << 8);
     short_delay();
 
     /* 5. 讀回線上的真實狀態。open-drain 寫 1 之後 IDR 才有意義：
