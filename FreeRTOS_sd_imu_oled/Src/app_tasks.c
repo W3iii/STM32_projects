@@ -315,10 +315,11 @@ static void sensor_task(void *arg)
                  * 殘值被當成新樣本寫進 CSV —— 看起來像「sensor 不動了」而不是
                  * 「壞掉了」。現在這筆直接不送進佇列。
                  *
-                 * 匯流排卡住（SDA 被拉住之類）driver 已經自己 recovery、重送過，
-                 * 走到這裡的是裝置層級的問題。連續失敗才重新 init：熱插拔回來的
-                 * MPU 在睡眠模式，要重寫 PWR_MGMT_1。init 沒過 = MPU 不見了
-                 * （被拔、接觸不良），標成離線，OLED 顯示 NO MPU，等 Display 重探。 */
+                 * 匯流排卡住（SDA 被拉住之類）時 driver 已經自己 recovery 過，
+                 * 下一筆就會正常；一直失敗的是裝置層級的問題。連續失敗才重新
+                 * init：熱插拔回來的 MPU 在睡眠模式，要重寫 PWR_MGMT_1。
+                 * init 沒過 = MPU 不見了（被拔、接觸不良），標成離線，
+                 * OLED 顯示 NO MPU，等 Display 重探。 */
                 if (++s_i2c_fails >= SENSOR_I2C_FAIL_LIMIT) {
                     s_mpu_ok    = (mpu6050_init() == 0) ? 1 : 0;
                     s_i2c_fails = 0;
@@ -470,9 +471,9 @@ static void display_task(void *arg)
             i2c1_lock();
             int rc = ina219_read(&p);       /* 兩筆交易，整段包在鎖內才同時刻 */
             if (rc != 0) {
-                /* 整筆重讀一次。driver 會自己重送 BUS 錯誤、處理卡住的匯流排，
-                 * 但不重送 NACK（裝置層級的事）。ina219_read 是兩筆交易，任一筆
-                 * 遇到暫時性的 NACK 整個讀取就作廢，偶發一次就讓這一幀顯示 "--"。
+                /* 整筆重讀一次。driver 只處理卡住的匯流排，不重送交易。
+                 * ina219_read 是兩筆交易，任一筆遇到暫時性的 NACK / 雜訊
+                 * 整個讀取就作廢，偶發一次就讓這一幀顯示 "--"。
                  * INA219 的暫存器重讀沒有副作用，這裡可以放心重讀。
                  * 代價：失敗時多花約 500µs（10Hz 下可忽略）。
                  * 真正的失敗率仍然看得到 —— status 的 i2c errors 是在 driver

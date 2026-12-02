@@ -806,7 +806,7 @@ i2c_status_t i2c1_bus_recovery(void)
 
 
 /* ========================================================================= */
-/*                  Bus 層級的錯誤處理（retry / 自動 recovery）              */
+/*                  Bus 層級的錯誤處理（自動 recovery）                      */
 /* ========================================================================= */
 
 /*
@@ -815,19 +815,17 @@ i2c_status_t i2c1_bus_recovery(void)
  * 自動做，使用者（device driver / task）不呼叫它，只處理「裝置不見了 →
  * 重新 init、標成離線」。
  *
- * 依錯誤種類處理：
- *   NACK     裝置不在 / 沒上電，重送也一樣 → 不 retry，直接回報
- *   BUS      BERR/ARLO/OVR，一次性干擾 → 最多再試 I2C_BUS_RETRIES 次
- *   TIMEOUT  卡住的話先 recovery，再試一次；沒卡住也再試一次
- * 處理完還是失敗就往上丟。
+ * 規則很單純：交易出錯（BUS / TIMEOUT）時看一眼匯流排，卡住就 recovery，
+ * 然後把這次的錯誤照實回報。不重送 —— 這筆就是失敗了：
+ *   - 資料有時效。Sensor 每 10ms 讀一次，晚 50ms 重讀到的已經不是這一刻的值，
+ *     放棄這筆、下個週期讀新的就好
+ *   - timeout 一次就是 50～100ms，重送等於再抓著 i2c1_lock 等一次
+ *   - 要不要重讀是使用者的事（有些暫存器讀了就清），例如 Display 讀 INA219
+ *     失敗會自己重讀一次
+ * NACK 不處理：那是裝置不在，匯流排沒事。
  *
- * 只重送「整筆交易」，而且次數很少：timeout 一次就是 50～100ms，一直持有
- * i2c1_lock。要不要重讀資料（有些暫存器讀了就清）是使用者的事，不在這裡做。
  * 全部跑在 task 脈絡（呼叫端持有 i2c1_lock），不會在 ISR 裡做 recovery。
  */
-#define I2C_BUS_RETRIES      2U      /* BUS 錯誤再試幾次 */
-#define I2C_TIMEOUT_RETRIES  1U      /* TIMEOUT 再試幾次（含 recovery 之後那次）*/
-
 static volatile uint32_t     s_rec_count;              /* 自動 recovery 次數 */
 static volatile i2c_status_t s_rec_last = I2C_OK;      /* 最後一次的結果 */
 
@@ -863,31 +861,14 @@ static int i2c_bus_stuck(void)
         || !(GPIOB->IDR & (1U << 9));     /* SDA low */
 }
 
-/* 這次失敗要不要再試。attempt = 已經試過幾次（第一次失敗時是 0）。 */
-static int i2c_retry(i2c_status_t st, uint32_t attempt)
+/* 交易結束後呼叫：出錯而且匯流排卡住就 recovery。st 原樣回傳。 */
+static i2c_status_t i2c_check_bus(i2c_status_t st)
 {
-    uint32_t limit;
-
-    if (st == I2C_ERR_BUS) {
-        limit = I2C_BUS_RETRIES;
-    } else if (st == I2C_ERR_TIMEOUT) {
-        limit = I2C_TIMEOUT_RETRIES;
-    } else {
-        return 0;                   /* OK / NACK / PARAM */
-    }
-    if (attempt >= limit) {
-        return 0;
-    }
-
-    if (i2c_bus_stuck()) {
-        i2c_status_t rc = i2c1_bus_recovery();
+    if ((st == I2C_ERR_TIMEOUT || st == I2C_ERR_BUS) && i2c_bus_stuck()) {
+        s_rec_last = i2c1_bus_recovery();
         s_rec_count++;
-        s_rec_last = rc;
-        if (rc != I2C_OK) {
-            return 0;               /* 救不回來（SCL 卡死 / SDA 放不掉），往上丟 */
-        }
     }
-    return 1;
+    return st;
 }
 
 void i2c1_recovery_stats(uint32_t *count, i2c_status_t *last)
@@ -896,46 +877,26 @@ void i2c1_recovery_stats(uint32_t *count, i2c_status_t *last)
     if (last)  { *last  = s_rec_last;  }
 }
 
-/* ---- 公開的交易 API：單次交易 + 上面的錯誤處理 ---- */
+/* ---- 公開的交易 API：做一次交易 → 檢查匯流排 → 回傳 ---- */
 
 i2c_status_t i2c1_write_reg(uint8_t slave_addr, uint8_t reg_addr, uint8_t data)
 {
-    i2c_status_t st;
-    uint32_t     n = 0;
-    do {
-        st = write_reg_once(slave_addr, reg_addr, data);
-    } while (i2c_retry(st, n++));
-    return st;
+    return i2c_check_bus(write_reg_once(slave_addr, reg_addr, data));
 }
 
 i2c_status_t i2c1_write_reg16(uint8_t slave_addr, uint8_t reg_addr, uint16_t data)
 {
-    i2c_status_t st;
-    uint32_t     n = 0;
-    do {
-        st = write_reg16_once(slave_addr, reg_addr, data);
-    } while (i2c_retry(st, n++));
-    return st;
+    return i2c_check_bus(write_reg16_once(slave_addr, reg_addr, data));
 }
 
 i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
 {
-    i2c_status_t st;
-    uint32_t     n = 0;
-    do {
-        st = read_regs_once(slave, reg, buf, len);
-    } while (i2c_retry(st, n++));
-    return st;
+    return i2c_check_bus(read_regs_once(slave, reg, buf, len));
 }
 
 i2c_status_t i2c1_read_regs_async(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
 {
-    i2c_status_t st;
-    uint32_t     n = 0;
-    do {
-        st = read_regs_async_once(slave, reg, buf, len);
-    } while (i2c_retry(st, n++));
-    return st;
+    return i2c_check_bus(read_regs_async_once(slave, reg, buf, len));
 }
 
 

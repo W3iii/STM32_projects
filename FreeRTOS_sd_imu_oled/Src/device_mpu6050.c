@@ -64,8 +64,8 @@ int mpu6050_init(void)
 {
     uint8_t id;
 
-    /* Step 1: 讀 WHO_AM_I。匯流排卡住時 driver 已經自己 recovery 過、
-     * 重送過了，還是 TIMEOUT 就是救不回來，回報就好。 */
+    /* Step 1: 讀 WHO_AM_I。匯流排卡住時 driver 會自己 recovery，
+     * 這裡只回報錯誤，要不要再試交給呼叫端（Display 每秒重探）。 */
     i2c_status_t st = i2c1_read_regs(MPU6050_ADDR, REG_WHO_AM_I, &id, 1);
 
     if (st == I2C_ERR_TIMEOUT) {

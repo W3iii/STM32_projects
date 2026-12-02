@@ -733,8 +733,9 @@ static void cli_cmd_i2cscan(int argc, char **argv)
  *
  * raw 模式是端到端測試：離開時 I2C1 是 disabled、SDA 被 slave 拉住。下一筆
  * 不管誰發的 I2C 交易（Display 每 100ms 讀 INA219、每秒重探 MPU，或錄製中的
- * Sensor）都會逾時，driver 偵測到匯流排卡住就自己 recovery 再重送。
- * 驗收方式是 status 的 i2c recovery 從 0 變 1、OLED / 取樣自動續跑。
+ * Sensor）都會逾時，driver 偵測到匯流排卡住就自己 recovery，那一筆算失敗，
+ * 之後的交易恢復正常。驗收方式是 status 的 i2c recovery 從 0 變 1、OLED /
+ * 取樣自動續跑。
  * 不需要先 start。
  */
 static void cli_cmd_i2cstuck(int argc, char **argv)
