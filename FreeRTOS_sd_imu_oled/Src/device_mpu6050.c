@@ -64,12 +64,11 @@ int mpu6050_init(void)
 {
     uint8_t id;
 
-    /* Step 1: 讀 WHO_AM_I，順便偵測 bus 狀態 */
+    /* Step 1: 讀 WHO_AM_I。匯流排卡住時 driver 已經自己 recovery 過、
+     * 重送過了，還是 TIMEOUT 就是救不回來，回報就好。 */
     i2c_status_t st = i2c1_read_regs(MPU6050_ADDR, REG_WHO_AM_I, &id, 1);
 
     if (st == I2C_ERR_TIMEOUT) {
-        /* bus 卡住，試著恢復 */
-        i2c1_bus_recovery();
         return -2;              /* bus error */
     }
     if (st != I2C_OK) {

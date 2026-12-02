@@ -9,6 +9,13 @@
  * 所有 transaction API 有 timeout 保護 + 回傳 status code，
  * sensor 掉線時不會卡死。
  *
+ * 錯誤處理分兩層：
+ *   driver（這裡）  匯流排層級的問題。BUS 錯誤自動重送；TIMEOUT 時若匯流排
+ *                   卡住（BUSY 不放、SDA/SCL 被拉低）自動 recovery 再重送。
+ *                   NACK 不重送。處理完還是失敗才回報。
+ *   使用者          裝置層級的問題。連續失敗 → 重新 init 裝置、標成離線、
+ *                   定期重探。不需要、也不應該自己呼叫 i2c1_bus_recovery()。
+ *
  * NOTE:
  *   STM32F4 的 I2C 硬體狀態機複雜（ST 後來在 F7/H7 重新設計），
  *   每個 flag 等待都可能因 bus 異常卡死，所以這份 driver 用
@@ -91,8 +98,9 @@ i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t le
  *   再產生一次 STOP condition，最後重新 init I2C。
  *
  * 何時呼叫：
- *   - 收到 I2C_ERR_TIMEOUT 後嘗試恢復
- *   - 系統啟動時保險呼叫一次
+ *   交易 API 在偵測到匯流排卡住時會自己呼叫，一般使用者不用碰。
+ *   公開出來是給診斷工具用（CLI 的 i2cscan / i2cstuck 手動測試）。
+ *   呼叫端必須持有 i2c1_lock()，只能在 task 脈絡。
  *
  * 回傳：
  *   I2C_OK             bus 釋放成功
@@ -133,6 +141,12 @@ int i2c1_async_busy(void);
 void i2c1_async_err_counts(uint32_t *nack, uint32_t *bus, uint32_t *timeout);
 
 i2c_status_t i2c1_bus_recovery(void);
+
+/* 交易 API 自動做 recovery 的累計次數，以及最後一次的結果（任一指標可為
+ * NULL）。理想次數為 0；非 0 代表匯流排曾經卡住 —— 通常是熱插拔、供電、
+ * 接觸或上拉電阻的問題。last 是 I2C_ERR_BUS / I2C_ERR_SCL_STUCK 表示
+ * 那次沒救回來。手動呼叫 i2c1_bus_recovery() 不算在內。 */
+void i2c1_recovery_stats(uint32_t *count, i2c_status_t *last);
 
 
 /* ========================================================================= */

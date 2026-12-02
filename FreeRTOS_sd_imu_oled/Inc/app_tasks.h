@@ -37,10 +37,6 @@ void app_tasks_start(void);
 /* Sensor 因佇列滿而丟棄的樣本數（理想為 0；給 CLI status 觀察用）。 */
 uint32_t app_tasks_overruns(void);
 
-/* Sensor 因連續 I2C 讀取失敗而觸發 bus recovery 的累計次數（理想為 0）。
- * 非 0 代表 I2C 匯流排曾經卡住 —— 通常是供電、接觸或拉電阻的問題。 */
-uint32_t app_tasks_i2c_recovers(void);
-
 /* MPU6050 目前在不在線（1/0）。開機探一次，之後 Display 每秒重探，LOGGING
  * 中由 Sensor 的讀取結果更新。不在線時 start 會被擋下（CLI 與按鈕）。 */
 int app_tasks_mpu_ok(void);

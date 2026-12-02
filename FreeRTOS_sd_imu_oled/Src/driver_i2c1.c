@@ -39,6 +39,7 @@
 #define I2C_SR1_OVR         (1U << 11)   /* Overrun/underrun */
 
 /* SR2 */
+#define I2C_SR2_MSL         (1U << 0)    /* Master mode */
 #define I2C_SR2_BUSY        (1U << 1)    /* Bus busy */
 
 /* CCR：時序設定 */
@@ -250,7 +251,7 @@ void i2c1_init(void)
 /*                          Write register                                   */
 /* ========================================================================= */
 
-i2c_status_t i2c1_write_reg(uint8_t slave_addr, uint8_t reg_addr, uint8_t data)
+static i2c_status_t write_reg_once(uint8_t slave_addr, uint8_t reg_addr, uint8_t data)
 {
     i2c_status_t st;
 
@@ -289,7 +290,7 @@ i2c_status_t i2c1_write_reg(uint8_t slave_addr, uint8_t reg_addr, uint8_t data)
 }
 
 
-i2c_status_t i2c1_write_reg16(uint8_t slave_addr, uint8_t reg_addr, uint16_t data)
+static i2c_status_t write_reg16_once(uint8_t slave_addr, uint8_t reg_addr, uint16_t data)
 {
     i2c_status_t st;
 
@@ -336,7 +337,7 @@ i2c_status_t i2c1_write_reg16(uint8_t slave_addr, uint8_t reg_addr, uint16_t dat
 /*                          Read registers                                   */
 /* ========================================================================= */
 
-i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
+static i2c_status_t read_regs_once(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
 {
     i2c_status_t st;
 
@@ -652,7 +653,7 @@ void I2C1_ER_IRQHandler(void)
     ISR_PORT_EXIT();
 }
 
-i2c_status_t i2c1_read_regs_async(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
+static i2c_status_t read_regs_async_once(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
 {
     if (buf == 0 || len == 0) {
         return I2C_ERR_PARAM;
@@ -745,8 +746,9 @@ i2c_status_t i2c1_bus_recovery(void)
      *    先擋掉還有一個理由：這種狀態下 SDA 很可能是 high（slave 根本沒在
      *    送資料），舊版會直接回 I2C_OK —— 匯流排明明是死的卻回報成功。
      *
-     *    正常運作中的短暫 clock stretching 不會誤判：recovery 只在連續多次
-     *    交易逾時之後才跑，這時還撐著超過一個 short_delay() 就是真的卡死。 */
+     *    正常運作中的短暫 clock stretching 不會誤判：自動 recovery 只在交易
+     *    逾時、而且等了幾百µs 匯流排還沒放開時才跑（見 i2c_bus_stuck），
+     *    這時還撐著超過一個 short_delay() 就是真的卡死。 */
     if (!(GPIOB->IDR & (1U << 8))) {
         i2c1_init();                /* 腳位切回 AF，把周邊交還給硬體 */
         return I2C_ERR_SCL_STUCK;
@@ -790,6 +792,140 @@ i2c_status_t i2c1_bus_recovery(void)
     i2c1_init();
 
     return result;
+}
+
+
+/* ========================================================================= */
+/*                  Bus 層級的錯誤處理（retry / 自動 recovery）              */
+/* ========================================================================= */
+
+/*
+ * 匯流排卡住是匯流排的狀態，跟哪顆裝置無關，而且判斷要看的東西（BUSY、
+ * SDA/SCL 腳位、周邊有沒有被關掉）只有 driver 看得到。所以 recovery 由這裡
+ * 自動做，使用者（device driver / task）不呼叫它，只處理「裝置不見了 →
+ * 重新 init、標成離線」。
+ *
+ * 依錯誤種類處理：
+ *   NACK     裝置不在 / 沒上電，重送也一樣 → 不 retry，直接回報
+ *   BUS      BERR/ARLO/OVR，一次性干擾 → 最多再試 I2C_BUS_RETRIES 次
+ *   TIMEOUT  卡住的話先 recovery，再試一次；沒卡住也再試一次
+ * 處理完還是失敗就往上丟。
+ *
+ * 只重送「整筆交易」，而且次數很少：timeout 一次就是 50～100ms，一直持有
+ * i2c1_lock。要不要重讀資料（有些暫存器讀了就清）是使用者的事，不在這裡做。
+ * 全部跑在 task 脈絡（呼叫端持有 i2c1_lock），不會在 ISR 裡做 recovery。
+ */
+#define I2C_BUS_RETRIES      2U      /* BUS 錯誤再試幾次 */
+#define I2C_TIMEOUT_RETRIES  1U      /* TIMEOUT 再試幾次（含 recovery 之後那次）*/
+
+static volatile uint32_t     s_rec_count;              /* 自動 recovery 次數 */
+static volatile i2c_status_t s_rec_last = I2C_OK;      /* 最後一次的結果 */
+
+/* 失敗後把周邊收乾淨，回傳匯流排是不是卡住了（1 = 需要 recovery）。
+ *
+ * polling 版逾時會直接 return，周邊可能還停在半途、佔著匯流排（MSL=1），
+ * 那是我們自己抓著，送 STOP 放掉就好，不算卡住。async 版逾時、ER 中斷都已經
+ * 送過 STOP，要先等它送完才能碰 CR1（見 i2c_begin）。 */
+static int i2c_bus_stuck(void)
+{
+    if (!(I2C1->CR1 & I2C_CR1_PE)) {
+        return 1;                   /* 周邊被關掉了（例如 i2cstuck 注入後）*/
+    }
+
+    uint32_t spin = 20000U;
+    while ((I2C1->CR1 & I2C_CR1_STOP) && spin) {
+        spin--;
+    }
+    if (I2C1->SR2 & I2C_SR2_MSL) {
+        I2C1->CR1 |= I2C_CR1_STOP;  /* 還是 master：自己放掉 */
+        spin = 20000U;
+        while ((I2C1->CR1 & I2C_CR1_STOP) && spin) {
+            spin--;
+        }
+    }
+    spin = 20000U;
+    while ((I2C1->SR2 & I2C_SR2_BUSY) && spin) {
+        spin--;
+    }
+
+    return (I2C1->SR2 & I2C_SR2_BUSY)
+        || !(GPIOB->IDR & (1U << 8))      /* SCL low */
+        || !(GPIOB->IDR & (1U << 9));     /* SDA low */
+}
+
+/* 這次失敗要不要再試。attempt = 已經試過幾次（第一次失敗時是 0）。 */
+static int i2c_retry(i2c_status_t st, uint32_t attempt)
+{
+    uint32_t limit;
+
+    if (st == I2C_ERR_BUS) {
+        limit = I2C_BUS_RETRIES;
+    } else if (st == I2C_ERR_TIMEOUT) {
+        limit = I2C_TIMEOUT_RETRIES;
+    } else {
+        return 0;                   /* OK / NACK / PARAM */
+    }
+    if (attempt >= limit) {
+        return 0;
+    }
+
+    if (i2c_bus_stuck()) {
+        i2c_status_t rc = i2c1_bus_recovery();
+        s_rec_count++;
+        s_rec_last = rc;
+        if (rc != I2C_OK) {
+            return 0;               /* 救不回來（SCL 卡死 / SDA 放不掉），往上丟 */
+        }
+    }
+    return 1;
+}
+
+void i2c1_recovery_stats(uint32_t *count, i2c_status_t *last)
+{
+    if (count) { *count = s_rec_count; }
+    if (last)  { *last  = s_rec_last;  }
+}
+
+/* ---- 公開的交易 API：單次交易 + 上面的錯誤處理 ---- */
+
+i2c_status_t i2c1_write_reg(uint8_t slave_addr, uint8_t reg_addr, uint8_t data)
+{
+    i2c_status_t st;
+    uint32_t     n = 0;
+    do {
+        st = write_reg_once(slave_addr, reg_addr, data);
+    } while (i2c_retry(st, n++));
+    return st;
+}
+
+i2c_status_t i2c1_write_reg16(uint8_t slave_addr, uint8_t reg_addr, uint16_t data)
+{
+    i2c_status_t st;
+    uint32_t     n = 0;
+    do {
+        st = write_reg16_once(slave_addr, reg_addr, data);
+    } while (i2c_retry(st, n++));
+    return st;
+}
+
+i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
+{
+    i2c_status_t st;
+    uint32_t     n = 0;
+    do {
+        st = read_regs_once(slave, reg, buf, len);
+    } while (i2c_retry(st, n++));
+    return st;
+}
+
+i2c_status_t i2c1_read_regs_async(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t len)
+{
+    i2c_status_t st;
+    uint32_t     n = 0;
+    do {
+        st = read_regs_async_once(slave, reg, buf, len);
+    } while (i2c_retry(st, n++));
+    return st;
 }
 
 

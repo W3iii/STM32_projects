@@ -70,13 +70,15 @@
 #define SD_PRESENCE_MS       1000
 #define BTN_DEBOUNCE_MS      20          /* EXTI 喚醒後等接點沉澱，再重讀電位確認 */
 
-/* 連續幾次 I2C 讀取失敗才觸發 bus recovery。偶發一次（雜訊、暫時性 NACK）
- * 重試就好；設 5 表示 50ms 內都讀不到才動手，避免小抖動就去搖匯流排。 */
+/* MPU6050 連續讀取失敗幾次才重新 init。匯流排卡住由 I2C driver 自己 recovery
+ * （見 driver_i2c1.h），這裡只處理裝置層級的問題：熱插拔回來的晶片已經回到
+ * power-on 預設（睡眠模式），要重寫 PWR_MGMT_1；init 沒過就標成離線。
+ * 設 5 表示 50ms 內都讀不到才動手，偶發一次就讓這筆作廢、下一輪再讀。 */
 #define SENSOR_I2C_FAIL_LIMIT  5
 
-/* Display 讀 INA219 連續失敗幾次才做 bus recovery。10Hz 下 5 次 = 0.5s。
- * 熱插拔（把 INA219 拔掉再插回）會在交易途中抽走 slave，插回的瞬間接點彈跳
- * 也可能讓它的狀態機停在半途抓著 SDA —— 那不會自己好，得搖 clock 把它踢出來。 */
+/* Display 讀 INA219 連續失敗幾次才重新 init。10Hz 下 5 次 = 0.5s。
+ * 同上，匯流排層級的問題 driver 已經處理過；熱插拔回來的 INA219 設定暫存器
+ * 回到預設值，init 會重寫，順便用 read-back 判斷它在不在。 */
 #define DISPLAY_I2C_FAIL_LIMIT 5
 
 /* INA219 不在線時的重探週期（Display 迴圈輪數）。10Hz 下 50 輪 = 5s。
@@ -125,17 +127,13 @@ static volatile uint32_t s_overruns;
 /* spi1_lock()/spi1_unlock() 的實作已搬到 bus_port_freertos.c（匯流排鎖屬於
  * bus 自己，見 bus_port.h）；這裡只在 app_tasks_start() 呼叫 bus_port_init()。 */
 
-/* I2C 健康度：連續失敗計數（成功即歸零）與累計 recovery 次數。
- * s_i2c_recovers 有兩個 writer（Sensor 與 Display），但兩邊都在持有 i2c1_lock
- * 期間才遞增，所以那支 mutex 已經把它序列化了；reader(CLI) 讀到舊值無害。
- * s_i2c_fails / s_ina_fails 各自只有一個 writer。 */
+/* I2C 裝置健康度：連續失敗計數（成功即歸零）。各自只有一個 writer。
+ * bus recovery 的次數由 I2C driver 自己記（i2c1_recovery_stats）。 */
 static uint32_t          s_i2c_fails;
 static uint32_t          s_ina_fails;     /* Display 讀 INA219 的連續失敗數 */
 static uint32_t          s_ina_reprobe;   /* 不在線時的重探倒數 */
-static volatile uint32_t s_i2c_recovers;
 
 uint32_t app_tasks_overruns(void) { return s_overruns; }
-uint32_t app_tasks_i2c_recovers(void) { return s_i2c_recovers; }
 
 /* Sensor 每輪更新的最新晶片溫度（×10，整數）。給 Display task 顯示用。
  * 單一 writer(Sensor) / 單一 reader(Display)、32-bit 對齊存取，讀到舊值無害，
@@ -152,9 +150,9 @@ static uint8_t       s_power_valid;     /* 0 = INA219 不在線或還沒量到 *
 static uint8_t       s_ina_present;     /* init 成功才在 Display 迴圈裡讀它 */
 
 /* MPU6050 在不在線。以前是開機探一次就定終身，開機沒接之後插上去也不會
- * 恢復。現在 bootstrap 給初值，之後兩個 writer：Sensor（LOGGING 中 recovery
- * 後重新 init 沒過 → 0）與 Display（每秒重探）。兩邊都只在持有 i2c1_lock
- * 時寫，跟 s_i2c_recovers 一樣由那支 mutex 序列化；Sensor 迴圈頂端不上鎖
+ * 恢復。現在 bootstrap 給初值，之後兩個 writer：Sensor（LOGGING 中連續讀取
+ * 失敗、重新 init 沒過 → 0）與 Display（每秒重探）。兩邊都只在持有 i2c1_lock
+ * 時寫，由那支 mutex 序列化；Sensor 迴圈頂端不上鎖
  * 讀它，讀到舊值只是晚一輪才停 / 才恢復取樣。 */
 static volatile uint8_t s_mpu_ok;
 static uint32_t      s_mpu_probe;       /* Display 的重探倒數 */
@@ -302,9 +300,8 @@ static void sensor_task(void *arg)
                 break;                               /* stop 落在這次等待中：不取這筆 */
             }
             if (!s_mpu_ok) {
-                /* 掉線中：不讀。每輪都去撞 NACK、每 50ms 搖一次匯流排沒有意義，
-                 * 還會把 recovery 計數灌爆。重探交給 Display（每秒一次），
-                 * 插回來之後這裡下一輪就接著取樣。 */
+                /* 掉線中：不讀。每 10ms 去撞一次 NACK 沒有意義，
+                 * 重探交給 Display（每秒一次），插回來之後這裡下一輪就接著取樣。 */
                 continue;
             }
 
@@ -318,19 +315,13 @@ static void sensor_task(void *arg)
                  * 殘值被當成新樣本寫進 CSV —— 看起來像「sensor 不動了」而不是
                  * 「壞掉了」。現在這筆直接不送進佇列。
                  *
-                 * 連續失敗才做 recovery：偶發一次（雜訊、NACK）重試就好，
-                 * 但 slave 把 SDA 拉住不放這種情況不會自己好，得手動搖 SCL
-                 * 把它從半途的交易踢出來。recovery 會關掉 I2C1、把腳位切成
-                 * GPIO bit-bang 九個 clock 再重新初始化，幾十微秒等級，只能
-                 * 在 task 脈絡做（所以不放在 ISR 的錯誤處理裡）。 */
+                 * 匯流排卡住（SDA 被拉住之類）driver 已經自己 recovery、重送過，
+                 * 走到這裡的是裝置層級的問題。連續失敗才重新 init：熱插拔回來的
+                 * MPU 在睡眠模式，要重寫 PWR_MGMT_1。init 沒過 = MPU 不見了
+                 * （被拔、接觸不良），標成離線，OLED 顯示 NO MPU，等 Display 重探。 */
                 if (++s_i2c_fails >= SENSOR_I2C_FAIL_LIMIT) {
-                    i2c1_bus_recovery();
-                    /* recovery 會重設周邊，要重新喚醒 sensor。init 沒過 = 不是
-                     * 匯流排卡住而是 MPU 不見了（被拔、接觸不良），標成離線，
-                     * OLED 顯示 NO MPU，等 Display 重探。 */
-                    s_mpu_ok       = (mpu6050_init() == 0) ? 1 : 0;
-                    s_i2c_fails    = 0;
-                    s_i2c_recovers++;
+                    s_mpu_ok    = (mpu6050_init() == 0) ? 1 : 0;
+                    s_i2c_fails = 0;
                 }
                 i2c1_unlock();
                 continue;                            /* 這筆作廢，等下一個週期 */
@@ -479,31 +470,24 @@ static void display_task(void *arg)
             i2c1_lock();
             int rc = ina219_read(&p);       /* 兩筆交易，整段包在鎖內才同時刻 */
             if (rc != 0) {
-                /* 重試一次。ina219_read 是兩筆交易，任一筆遇到暫時性的
-                 * NACK / 雜訊整個讀取就作廢，而原本沒有任何重試 —— 於是
-                 * 偶發一次 glitch 就讓這一幀顯示 "--"。麵包板上的 I2C 偶爾
-                 * 出錯是常態，一次重試就能把絕大多數蓋掉。
+                /* 整筆重讀一次。driver 會自己重送 BUS 錯誤、處理卡住的匯流排，
+                 * 但不重送 NACK（裝置層級的事）。ina219_read 是兩筆交易，任一筆
+                 * 遇到暫時性的 NACK 整個讀取就作廢，偶發一次就讓這一幀顯示 "--"。
+                 * INA219 的暫存器重讀沒有副作用，這裡可以放心重讀。
                  * 代價：失敗時多花約 500µs（10Hz 下可忽略）。
-                 * 真正的失敗率仍然看得到 —— status 的 i2c err 是在 driver
-                 * 層計數的，重試不會把它藏起來。 */
+                 * 真正的失敗率仍然看得到 —— status 的 i2c errors 是在 driver
+                 * 層計數的，重讀不會把它藏起來。 */
                 rc = ina219_read(&p);
             }
 
-            /* 重試還是失敗就開始累計。連續 DISPLAY_I2C_FAIL_LIMIT 次才動手 ——
-             * 偶發 NACK 上面那次重試已經蓋掉了，還過不去就不是雜訊。
-             *
-             * 以前這裡沒有任何 recovery：bus_recovery 只接在 Sensor task 上，
-             * 而 Sensor 只有 logging 中才在跑。所以把 INA219 拔掉再插回、
-             * slave 卡住 SDA 時，OLED 就永遠停在 "--"，沒人去救。
-             *
-             * recovery 之後要重跑 ina219_init()：熱插拔回來的晶片已經回到
-             * power-on 預設值，而且 init 的 config read-back 順便當在線偵測。 */
+            /* 重讀還是失敗就開始累計。連續 DISPLAY_I2C_FAIL_LIMIT 次就重新
+             * init：熱插拔回來的晶片已經回到 power-on 預設值，而且 init 的
+             * config read-back 順便當在線偵測，沒過就標成離線、交給重探。
+             * 匯流排卡住不在這裡處理，driver 已經自己 recovery 過了。 */
             if (rc != 0) {
                 if (++s_ina_fails >= DISPLAY_I2C_FAIL_LIMIT) {
-                    i2c1_bus_recovery();
                     s_ina_present = (ina219_init() == 0) ? 1 : 0;
                     s_ina_fails   = 0;
-                    s_i2c_recovers++;       /* 在 i2c1_lock 內，與 Sensor 序列化 */
                 }
             } else {
                 s_ina_fails = 0;
@@ -525,7 +509,7 @@ static void display_task(void *arg)
         } else {
             /* 不在線：每 INA_REPROBE_PERIOD 輪重探一次，讓插回來的晶片能自己
              * 回到線上。s_ina_present 以前是開機探一次就定終身 —— 開機時沒接
-             * （或 recovery 後 init 沒過）就再也不會讀，插回去也不會恢復。 */
+             * （或連續失敗後重新 init 沒過）就再也不會讀，插回去也不會恢復。 */
             if (++s_ina_reprobe >= INA_REPROBE_PERIOD) {
                 s_ina_reprobe = 0;
                 i2c1_lock();

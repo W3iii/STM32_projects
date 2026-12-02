@@ -254,11 +254,22 @@ static void cli_status(int argc, char **argv)
         cli_print_u32(tmo);
         usart1_send_string("\r\n");
     }
-    /* Sensor 連續 I2C 讀取失敗而觸發 bus recovery 的次數，理想 0。
-     * 非 0 代表匯流排曾經卡住 —— 通常是供電、接觸或拉電阻的問題。 */
-    cli_label("recovery");
-    cli_print_u32(app_tasks_i2c_recovers());
-    usart1_send_string("\r\n");
+    /* I2C driver 偵測到匯流排卡住而自動 recovery 的次數，理想 0。
+     * 非 0 代表匯流排曾經卡住 —— 通常是熱插拔、供電、接觸或拉電阻的問題。
+     * 最後一次沒救回來的話，順便印出原因。 */
+    {
+        uint32_t     rec_n    = 0;
+        i2c_status_t rec_last = I2C_OK;
+        i2c1_recovery_stats(&rec_n, &rec_last);
+        cli_label("recovery");
+        cli_print_u32(rec_n);
+        if (rec_n != 0U) {
+            usart1_send_string(rec_last == I2C_OK            ? "  (last: ok)"
+                             : rec_last == I2C_ERR_SCL_STUCK ? "  (last: SCL held low)"
+                                                             : "  (last: SDA still low)");
+        }
+        usart1_send_string("\r\n");
+    }
 
     /* ── chip：晶片溫度（VREFINT 補償後，die 溫非室溫）＋ 實際 VDDA ──
      * VDDA 用出廠 VREFINT_CAL 換算，誤差約幾十 mV，拿來判斷 SD 供電夠不夠
@@ -718,12 +729,13 @@ static void cli_cmd_i2cscan(int argc, char **argv)
  * i2cstuck —— 故障注入，驗證 bus recovery 真的能救回卡住的匯流排。
  *
  *   i2cstuck        注入後立刻手動 recovery，三行輸出把整個流程驗完
- *   i2cstuck raw    只注入就放手，讓 Sensor task 的自動路徑去救
+ *   i2cstuck raw    只注入就放手，讓 driver 的自動 recovery 去救
  *
- * raw 模式是端到端測試：離開時 I2C1 是 disabled，之後每筆 mpu6050_read_all()
- * 都會吃滿逾時，連續 SENSOR_I2C_FAIL_LIMIT 次後 app_tasks.c 觸發 recovery。
- * 驗收方式是 status 的 i2c recov 從 0 變 1、取樣自動續跑（CSV 中間少幾筆）。
- * 要先 start 讓 Sensor task 在跑，否則沒人會去救，匯流排會一直卡著。
+ * raw 模式是端到端測試：離開時 I2C1 是 disabled、SDA 被 slave 拉住。下一筆
+ * 不管誰發的 I2C 交易（Display 每 100ms 讀 INA219、每秒重探 MPU，或錄製中的
+ * Sensor）都會逾時，driver 偵測到匯流排卡住就自己 recovery 再重送。
+ * 驗收方式是 status 的 i2c recovery 從 0 變 1、OLED / 取樣自動續跑。
+ * 不需要先 start。
  */
 static void cli_cmd_i2cstuck(int argc, char **argv)
 {
@@ -737,8 +749,8 @@ static void cli_cmd_i2cstuck(int argc, char **argv)
 
     if (raw) {
         i2c1_unlock();      /* 匯流排就這樣壞著交出去 */
-        usart1_send_string("  left broken: Sensor task should recover in ~250ms\r\n");
-        usart1_send_string("  check 'status' i2c recov (needs logging active)\r\n");
+        usart1_send_string("  left broken: next I2C transaction should auto-recover\r\n");
+        usart1_send_string("  check 'status' i2c recovery\r\n");
         return;
     }
 
