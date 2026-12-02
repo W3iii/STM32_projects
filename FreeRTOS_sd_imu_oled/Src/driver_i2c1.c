@@ -149,6 +149,39 @@ static i2c_status_t wait_addr(void)
     return I2C_OK;
 }
 
+/*
+ * 每筆交易的開頭（polling / async / scan 都走這裡）：等上一筆的 STOP 真的
+ * 送完，才碰 CR1，然後發 START。
+ *
+ * `CR1 |= STOP` 只是提出請求，函式寫完就 return 了，硬體還要 1～3µs 才在線上
+ * 產生 STOP、把 CR1.STOP 清掉。RM0090 規定 STOP/START/PEC 還沒被硬體清除前，
+ * 軟體不能寫 CR1：`CR1 |= X` 是讀-改-寫，讀到 STOP=1、硬體剛好在這時清掉、
+ * 再寫回 1，就變成第二個 STOP 請求，會把下一筆剛發出的 START 打斷。
+ *
+ * 實際踩到：ina219_init() 是 polling 寫設定後馬上 async 讀回，async 開頭的
+ * `CR1 |= ACK` 落進這個窗口。現場是 state=ADDR_W、只進過一次 ISR、SR1=0、
+ * SR2=0（MSL/BUSY 都清了），每次開機都失敗；改到不相干的檔案、程式碼位置
+ * 一移就會出現或消失。
+ *
+ * 所以規則是：STOP 之後不再寫 CR1（ACK/POS 不在交易結尾恢復），一律等到
+ * 下一筆開頭，確定 STOP 清掉、bus 空了，才一次設好 ACK=1、POS=0 再 START。
+ * 正常只等 1～3µs；真的卡住，上限約幾百µs，之後交給各自的逾時處理。
+ */
+static void i2c_begin(void)
+{
+    uint32_t spin = 20000U;     /* @168MHz 約數百µs */
+    while ((I2C1->CR1 & I2C_CR1_STOP) && spin) {
+        spin--;
+    }
+    spin = 20000U;
+    while ((I2C1->SR2 & I2C_SR2_BUSY) && spin) {
+        spin--;
+    }
+
+    I2C1->CR1 = (I2C1->CR1 | I2C_CR1_ACK) & ~I2C_CR1_POS;   /* 交易預設值 */
+    I2C1->CR1 |= I2C_CR1_START;
+}
+
 
 /* ========================================================================= */
 /*                          Initialization                                   */
@@ -216,8 +249,8 @@ i2c_status_t i2c1_write_reg(uint8_t slave_addr, uint8_t reg_addr, uint8_t data)
 {
     i2c_status_t st;
 
-    /* 1. START */
-    I2C1->CR1 |= I2C_CR1_START;
+    /* 1. START（i2c_begin 會先等上一筆的 STOP 送完）*/
+    i2c_begin();
     st = wait_flag(I2C_SR1_SB);
     if (st != I2C_OK) return st;
 
@@ -255,8 +288,8 @@ i2c_status_t i2c1_write_reg16(uint8_t slave_addr, uint8_t reg_addr, uint16_t dat
 {
     i2c_status_t st;
 
-    /* 1. START */
-    I2C1->CR1 |= I2C_CR1_START;
+    /* 1. START（i2c_begin 會先等上一筆的 STOP 送完）*/
+    i2c_begin();
     st = wait_flag(I2C_SR1_SB);
     if (st != I2C_OK) return st;
 
@@ -307,7 +340,7 @@ i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t le
     }
 
     /* ===== 前半段：寫 register address ===== */
-    I2C1->CR1 |= I2C_CR1_START;
+    i2c_begin();
     st = wait_flag(I2C_SR1_SB);
     if (st != I2C_OK) return st;
 
@@ -365,7 +398,7 @@ i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t le
         buf[0] = (uint8_t)I2C1->DR;
         buf[1] = (uint8_t)I2C1->DR;
 
-        I2C1->CR1 &= ~I2C_CR1_POS;          /* 恢復正常 */
+        /* POS 不在這裡清：STOP 剛設，不能寫 CR1。下一筆的 i2c_begin() 會清。 */
 
     } else {
         /* ---- Case 3：讀 N >= 3 byte ---- */
@@ -397,9 +430,7 @@ i2c_status_t i2c1_read_regs(uint8_t slave, uint8_t reg, uint8_t *buf, uint8_t le
         buf[len - 1] = (uint8_t)I2C1->DR;   /* 最後一 byte */
     }
 
-    /* 收尾：把 ACK 設回 1，給下次 transaction 用 */
-    I2C1->CR1 |= I2C_CR1_ACK;
-
+    /* ACK 不在這裡設回 1：STOP 剛設，不能寫 CR1。下一筆的 i2c_begin() 會設。 */
     return I2C_OK;
 }
 
@@ -482,12 +513,12 @@ void i2c1_async_err_counts(uint32_t *nack, uint32_t *bus, uint32_t *timeout)
     if (timeout) { *timeout = s_err_timeout; }
 }
 
-/* 收尾：關中斷、把 ACK/POS 復原成下一筆交易的預設值，喚醒等待者。 */
+/* 收尾：關中斷、喚醒等待者。
+ * 不在這裡把 ACK/POS 恢復成預設值：呼叫前多半剛設了 STOP，這時不能寫 CR1
+ * （見 i2c_begin），交給下一筆交易開頭的 i2c_begin() 一次設好。 */
 static void i2c_async_finish(i2c_status_t st)
 {
     I2C1->CR2 &= ~(I2C_CR2_ITEVTEN | I2C_CR2_ITBUFEN | I2C_CR2_ITERREN);
-    I2C1->CR1 &= ~I2C_CR1_POS;
-    I2C1->CR1 |=  I2C_CR1_ACK;
 
     if (st == I2C_ERR_NACK) { s_err_nack++; }
     else if (st != I2C_OK)  { s_err_bus++;  }
@@ -647,34 +678,23 @@ i2c_status_t i2c1_read_regs_async(uint8_t slave, uint8_t reg, uint8_t *buf, uint
      * 資料階段一旦 NACK 旗標就留著了。 */
     I2C1->SR1 &= ~(I2C_SR1_AF | I2C_SR1_BERR | I2C_SR1_ARLO | I2C_SR1_OVR);
 
-    I2C1->CR1 |= I2C_CR1_ACK;
-
-    /* 等匯流排空下來再發 START。RM0090 要求 START 只能在 BUSY=0 時發起，
-     * 否則可能產生不了正確的 START。ina219_read() 連續兩筆交易背靠背，
-     * 第一筆的 STOP 在線上還要約一個 SCL 週期（400kHz 下 2.5µs）才成形，
-     * 而 task 被喚醒後可能更快就發下一個 START —— 這是偶發失敗的合理來源。
-     * 上限抓短（幾百µs）：真的卡住由後面的 50ms 逾時處理，這裡不該久等。 */
-    {
-        uint32_t spin = 20000U;      /* @168MHz 約數百µs */
-        while ((I2C1->SR2 & I2C_SR2_BUSY) && spin) {
-            spin--;
-        }
-    }
-
     /* 先發 START，再開中斷。SB 同樣是準位觸發，所以就算 START 很快完成、
      * SB 在開中斷之前就置位，ITEVTEN 一開仍會立刻進 ISR，不會漏事件。
      * 反過來（先開中斷）就有上面說的空窗。
-     * 寫入階段不開 ITBUFEN（見上方陷阱 1），讀取階段才依長度打開。 */
-    I2C1->CR1 |= I2C_CR1_START;
+     * 寫入階段不開 ITBUFEN（見上方陷阱 1），讀取階段才依長度打開。
+     *
+     * i2c_begin() 先等上一筆的 STOP 送完、bus 空了才碰 CR1。ina219_init()
+     * 是 polling 寫完馬上 async 讀，ina219_read() 是兩筆 async 背靠背，
+     * 上一筆的 STOP 這時多半還在線上。 */
+    i2c_begin();
     I2C1->CR2 |= (I2C_CR2_ITEVTEN | I2C_CR2_ITERREN);
 
     if (i2c1_xfer_wait() != 0) {
         /* 狀態機沒把交易推完（bus stuck、中斷沒來）。把周邊收乾淨再回報，
-         * 否則下一筆交易會踩在半途的狀態上。 */
+         * 否則下一筆交易會踩在半途的狀態上。ACK/POS 交給下一筆的
+         * i2c_begin()：STOP 剛設，不能再寫 CR1。 */
         I2C1->CR2 &= ~(I2C_CR2_ITEVTEN | I2C_CR2_ITBUFEN | I2C_CR2_ITERREN);
         I2C1->CR1 |=  I2C_CR1_STOP;
-        I2C1->CR1 &= ~I2C_CR1_POS;
-        I2C1->CR1 |=  I2C_CR1_ACK;
         s_a.state  = AST_IDLE;
         s_a.done   = 1;
         s_err_timeout++;
@@ -836,8 +856,8 @@ int i2c1_inject_sda_stuck(uint8_t slave)
  */
 static int i2c1_bus_probe(uint8_t addr)
 {
-    /* START */
-    I2C1->CR1 |= I2C_CR1_START;
+    /* START。掃描是 112 筆背靠背，上一筆的 STOP 多半還在送 */
+    i2c_begin();
     if (wait_flag(I2C_SR1_SB) != I2C_OK) {
         return 0;
     }
